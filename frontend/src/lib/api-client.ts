@@ -76,16 +76,27 @@ export interface UploadOptions {
   signal?: AbortSignal;
 }
 
-/** 与后端 ChunkedUploadService.CHUNK_SIZE 必须一致 */
-export const CHUNK_SIZE = 8 * 1024 * 1024;
+/**
+ * 与后端 ChunkedUploadService.CHUNK_SIZE 必须一致。
+ *
+ * 4MB 而不是 8MB：慢速上行（家宽 / 4G）下 8MB 一片会让 Cloudflare 等源站
+ * 超过 100 秒而返回 524，前几片随机失败。减半后每片耗时明显低于超时线。
+ */
+export const CHUNK_SIZE = 4 * 1024 * 1024;
 
 /** 不超过一片的文件没必要走「开会话 → 传片 → 合并」三段式，直接一次性 POST */
 const CHUNK_THRESHOLD = CHUNK_SIZE;
 
-/** 并发片数：单连接在跨地域链路上很容易被卡在几百 KB/s，3 路并发是体感与成本的折中 */
-const CHUNK_CONCURRENCY = 3;
+/**
+ * 并发片数。
+ *
+ * 从 3 降到 2：慢速上行时 3 路会把带宽切成三份，每片都变慢，
+ * 反而更容易撞上 CF 的 100 秒上限（524）。2 路让每片更快结束，
+ * 总耗时基本不变，稳定性明显更好。
+ */
+const CHUNK_CONCURRENCY = 2;
 
-/** 单片最多尝试次数（含首次）。分片的意义就是「失败的只有 8MB」，重传必须便宜 */
+/** 单片最多尝试次数（含首次）。分片的意义就是「失败的只有 4MB」，重传必须便宜 */
 const CHUNK_ATTEMPTS = 3;
 
 /** 后端 / 前置代理返回的都是 `{success,error}` 或 HTML 错页，统一抽成一句话 */

@@ -1,6 +1,7 @@
 package com.qrstudio.controller;
 
 import com.qrstudio.common.FileValidator;
+import com.qrstudio.upload.Mp4Faststart;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.*;
@@ -21,6 +22,9 @@ public class UploadController {
     private static final int BUFFER_SIZE = 64 * 1024;
 
     private final FileValidator fileValidator;
+
+    /** 短视频（<4MB，走一次性上传）同样要修 moov，否则手机上一样黑屏 */
+    private final Mp4Faststart mp4Faststart;
 
     @Value("${app.upload.dir:data/uploads}")
     private String uploadDirPath;
@@ -83,6 +87,14 @@ public class UploadController {
                 if (targetFile.exists()) {
                     Files.deleteIfExists(tempFile.toPath());
                 } else {
+                    // 视频若把 moov 排在 mdat 之后，手机端会一直黑屏等整包下载（见 Mp4Faststart）
+                    if (mp4Faststart.supports(ext) && !mp4Faststart.moovAtFront(tempFile)) {
+                        File fixed = mp4Faststart.rewrite(tempFile, uploadDir, ext);
+                        if (fixed != null) {
+                            Files.deleteIfExists(tempFile.toPath());
+                            tempFile = fixed;
+                        }
+                    }
                     Files.move(tempFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
                 }
                 tempFile = null;

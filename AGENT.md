@@ -792,7 +792,7 @@ brief 的 0.42 / 0.30 是浅底素材上的结论。换到「白底 + 深色主�
 | POST | `/api/auth/logout` | 匿名 | 清 Cookie |
 | POST | `/api/qr/dynamic` | 可能需付费 | 创建活码，返回 `{id, shortCode}` |
 | GET | `/api/qr/dynamic/{shortCode}` | 公开 | 落地页取数，**副作用：写一条 scan_log** |
-| POST | `/api/upload` | 公开 | 多文件上传（≤ 8MB 走这条），见 §8 |
+| POST | `/api/upload` | 公开 | 多文件上传（≤ 4MB 走这条），见 §8 |
 | POST | `/api/upload/chunk/init` | 登录 | 分片上传开会话：`{fileName, fileSize, contentType}` → `{uploadId, chunkSize, totalChunks}` |
 | PUT | `/api/upload/chunk` | 登录 | 传一片：query `uploadId` + `index`，body 是裸字节（`application/octet-stream`） |
 | POST | `/api/upload/chunk/complete` | 登录 | 合并分片，返回结构与 `/api/upload` 一致 |
@@ -900,7 +900,14 @@ IP 取自 `X-Forwarded-For` 第一段（经 Next rewrites 转发后 `remoteAddr`
 
 **为什么有它**：后端自己允许 500MB，但请求要先过 Cloudflare，而 CF 按套餐把单请求体卡在
 100MB（Free/Pro）、200MB（Business），超了在边缘直接回 413、请求根本到不了 Spring。
-把文件切成 **8MB** 一片之后，任何一层代理的上限都不再相干 —— 253MB 的视频现在能正常传完。
+把文件切成 **4MB** 一片之后，任何一层代理的上限都不再相干 —— 253MB 的视频现在能正常传完。
+
+> 片大小 **2026-11-29 由 8MB 降到 4MB**，前端并发由 3 降到 2。
+> 触发点是实测到的 **Cloudflare 524**（`Content Too Large` 之外的另一种边缘超时）：
+> CF 在「源站 100 秒无响应」时掐断连接，而慢速上行（家宽 / 4G）下 8MB 一片、
+> 3 路并发会把带宽摊成三份，单片耗时逼近 100 秒，于是前几片随机 524、
+> 靠客户端重试才补齐。减半后单片耗时远低于超时线，重试从「常态」变回「保险」。
+> **不要只改一边**：前端 `CHUNK_SIZE` 与后端 `ChunkedUploadService.CHUNK_SIZE` 必须一致。
 
 | 端点 | 作用 |
 |---|---|
@@ -914,18 +921,62 @@ IP 取自 `X-Forwarded-For` 第一段（经 Next rewrites 转发后 `remoteAddr`
 
 设计要点（都是踩过或容易踩的）：
 
-- **每片独立成文件，不追加到同一个文件**：前端默认 3 路并发，追加需要外部锁；更麻烦的是任一连接断开都会留下「中间缺一段」的脏文件，事后无法定位缺哪儿。独立文件后，缺片能精确报出序号，重传只补那一片。
-- **分片大小严格校验**（`data.length == min(8MB, fileSize - index*8MB)`）：既挡坏请求，也保证合并后的字节数必然等于声明值。
+- **每片独立成文件，不追加到同一个文件**：前端默认 2 路并发，追加需要外部锁；更麻烦的是任一连接断开都会留下「中间缺一段」的脏文件，事后无法定位缺哪儿。独立文件后，缺片能精确报出序号，重传只补那一片。
+- **分片大小严格校验**（`data.length == min(4MB, fileSize - index*4MB)`）：既挡坏请求，也保证合并后的字节数必然等于声明值。
 - **写入幂等**：同一片重传直接覆盖，客户端重试不用先清理。
 - **会话能跨进程恢复**：`meta.properties` 落在分片目录里，后端重启后 `requireSession` 从磁盘恢复，用户不必重传已传的部分。
 - **防路径穿越**：`uploadId` 必须匹配 `^[0-9a-f]{32}$`，否则直接 410 —— 拼路径之前先卡格式。
 - **错误码要分三档**：400（参数错）/ 409（缺片，补传即可）/ 410（会话过期，只能整体重来）。前端据此决定「重试单片」还是「重新开始」。
 - **定时清理**：`@Scheduled` 每天 04:20 删掉超过 24 小时仍未完成的分片目录，用户关页面/断网留下的半截数据不能一直占盘。
 
-前端对应 `lib/api-client.ts` 的 `uploadFile` / `uploadFiles`：≤ 8MB 走一次性 `POST /api/upload`，
+前端对应 `lib/api-client.ts` 的 `uploadFile` / `uploadFiles`：≤ 4MB 走一次性 `POST /api/upload`，
 更大的自动切片，进度用 `XMLHttpRequest.upload.onprogress`（`fetch` 没有上传进度），
 单片失败重试 3 次（只重试网络错误与 5xx，4xx 直接抛给上层）。
 `CHUNK_SIZE` 前后端必须一致 —— 只改一边会立刻收到「分片大小不符」400。
+
+#### 视频落盘：moov 必须前置，否则手机端永远黑屏（`Mp4Faststart`）
+
+**现象**：同样一个 mp4，桌面 Chrome 打开落地页几秒就出画面，手机扫码却一直黑屏转圈，
+甚至永远出不来。文件本身完好，`ffprobe` 也能读出时长。
+
+**根因**：mp4 的索引 `moov` 排在 `mdat`（媒体数据）**之后**，即文件最末尾 ——
+这是 ffmpeg 不加 `-movflags +faststart` 时的默认布局，iPhone 导出的 `.mov` 也基本如此。
+桌面浏览器会聪明地发一个尾部 Range 把索引读回来；微信 X5 内核和相当一部分安卓浏览器
+**不会**，只能从前向后顺序下载，必须先下完整个文件才拿得到时长 / 分辨率 / 关键帧表。
+253MB 的视频在手机上就是「一直加载」。
+
+**判据**（`Mp4Faststart.moovAtFront`）：顺 box 链扫前 2MB，遇到 `moov` → 索引在前（不动）；
+遇到 `mdat` → 索引在后（要重封装）。结构异常一律按「已优化」处理，看不懂的文件不动。
+
+**修法**：合并落盘前跑一次 `ffmpeg -c copy -movflags +faststart`，纯拷贝不重编码。
+实测 191MB 耗时约 1.5 秒（整个 `complete` 3.7 秒），落盘结构从
+`ftyp → free → mdat → moov` 变成 `ftyp → moov → free → mdat`，`ffprobe` 首个请求就能读到 duration。
+
+几条容易踩的：
+
+- **输出文件名必须带真实容器扩展名**。合并阶段的临时文件叫 `up-xxx.part`，
+  若从它身上取扩展名会得到 `.part`，ffmpeg 直接报 `Error initializing the muxer ... Invalid argument`，
+  而且它**不会**让上传失败（降级保留原文件），很容易误判成「代码没生效」。扩展名要从原始文件名取。
+- **只在首次落盘时跑**：`targetFile.exists()` 命中去重就直接复用，不重复重封装（实测 2.26s vs 3.73s）。
+- **失败必须降级**：ffmpeg 缺失、超时（180s）、退出码非 0，一律保留原文件并 `warn`。
+  起播优化不能把一次成功的上传判死。
+- **文件名 hash 的语义变了**：文件名仍是「合并后原始内容」的 SHA-256，但落盘内容是重封装过的，
+  所以 `sha256(文件内容) ≠ 文件名`。去重依然正确 —— 同一个原始文件每次上传都得到同一个 hash。
+- **一次性上传路径也要修**：<4MB 的短视频同样可能是手机拍的，`UploadController` 里做了同样的处理。
+
+**存量文件修复**（代码只对「新上传」生效，老文件不会自己变好）。部署后在服务器上执行：
+
+```bash
+cd ~/qr-code-generation/backend/data/uploads
+for f in *.mp4 *.mov *.m4v; do
+  [ -f "$f" ] || continue
+  ext="${f##*.}"
+  ffmpeg -y -v error -i "$f" -c copy -movflags +faststart "$f.fast.$ext" \
+    && mv -f "$f.fast.$ext" "$f" && echo "fixed: $f"
+done
+```
+
+对已经 faststart 的文件重跑也无害（结果相同），只是白花几秒。
 
 #### 大文件上传的两个必踩坑
 
@@ -962,7 +1013,7 @@ CF 的**单请求体上限按套餐**：Free 100MB / Pro 100MB / Business 200MB 
 最容易误判成「253MB 超过了 500MB」。
 判断方法：`curl -sI https://<域名>/ | findstr /i server`，如果是 `cloudflare` 就先怀疑它。
 三种绕法：压到 100MB 以内最省事；上传走灰云子域直连源站；改分片上传。
-**2026-11-29 已实现第三种**（`upload` 包，8MB 一片），所以现在前两种只是备选，
+**2026-11-29 已实现第三种**（`upload` 包，4MB 一片），所以现在前两种只是备选，
 不必再要求用户先压视频。
 
 响应结构与其它接口不同（前端 `ContentForm` 依赖此形状，改动需同步）：

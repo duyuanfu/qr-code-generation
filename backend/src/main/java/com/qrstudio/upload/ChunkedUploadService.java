@@ -57,11 +57,16 @@ public class ChunkedUploadService {
     /**
      * 单片刻度。
      *
-     * <p>8MB 的取值是三方面折中：远低于 CF 最低档的 100MB（留出 12 倍余量，
-     * 即使将来换成 50MB 的代理也不会碰线）；单片失败重传的代价只有 8MB；
-     * 500MB 的文件切 63 片，并发 3 路时请求数也不至于把服务端压出问题。
+     * <p><b>2026-11-29 由 8MB 降到 4MB</b>，原因是实测撞到了 Cloudflare 的 524：
+     * CF 在「源站 100 秒内没有响应」时直接掐断，而慢速上行（家宽 / 4G）下
+     * 8MB 一片、3 路并发会把带宽摊薄，单片耗时逼近甚至越过 100 秒，
+     * 于是前几片随机 524、靠客户端重试才补齐。4MB 让单片耗时直接减半，
+     * 配合前端并发降到 2 路，每片都能稳稳落在超时线以内。
+     *
+     * <p>同时它仍然远低于 CF 最低档的 100MB（25 倍余量），
+     * 单片失败重传的代价也只有 4MB。
      */
-    public static final int CHUNK_SIZE = 8 * 1024 * 1024;
+    public static final int CHUNK_SIZE = 4 * 1024 * 1024;
 
     /** 上传会话最长存活时间：超过这个时间未完成的分片目录由定时任务清掉 */
     private static final int SESSION_TTL_HOURS = 24;
@@ -72,6 +77,9 @@ public class ChunkedUploadService {
     private static final Pattern UPLOAD_ID = Pattern.compile("^[0-9a-f]{32}$");
 
     private final FileValidator fileValidator;
+
+    /** 合并后的视频若 moov 在尾部，交给它重封装一份可边下边播的副本 */
+    private final Mp4Faststart mp4Faststart;
 
     @Value("${app.upload.dir:data/uploads}")
     private String uploadDirPath;
@@ -244,6 +252,17 @@ public class ChunkedUploadService {
             if (targetFile.exists()) {
                 Files.deleteIfExists(tempFile.toPath());
             } else {
+                // 5. 手机拍的 mp4（尤其 iPhone）常把 moov 排在 mdat 之后。桌面浏览器会跳到
+                //    文件末尾读索引，微信 X5 / 部分安卓不会 —— 只能整包下完才出第一帧，
+                //    253MB 的视频在手机上就是「一直黑屏转圈」。落盘前顺手把索引前置。
+                //    注意：修复失败只会退回原文件，绝不让一次成功的上传失败。
+                if (mp4Faststart.supports(ext) && !mp4Faststart.moovAtFront(tempFile)) {
+                    File fixed = mp4Faststart.rewrite(tempFile, uploadDir, ext);
+                    if (fixed != null) {
+                        Files.deleteIfExists(tempFile.toPath());
+                        tempFile = fixed;
+                    }
+                }
                 Files.move(tempFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
             tempFile = null;

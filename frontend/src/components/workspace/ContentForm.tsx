@@ -3,7 +3,7 @@ import { QRContentType, VCardData, MediaItem } from '@/types/qr';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { UploadCloud, X, Film, FileText, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
-import { authHeaders } from '@/lib/api-client';
+import { ApiError, uploadFiles } from '@/lib/api-client';
 
 /** 与后端 app.upload.max-file-size-mb / spring.servlet.multipart.max-file-size 保持一致 */
 const MAX_UPLOAD_MB = 500;
@@ -145,57 +145,31 @@ export const ContentForm: React.FC<ContentFormProps> = ({
       return;
     }
 
-    setUploadProgress(20);
+    setUploadProgress(0);
     setUploadingName(selected.length > 1 ? `${selected.length} 个文件` : selected[0].name);
 
     try {
-      const formData = new FormData();
-      selected.forEach((file) => {
-        formData.append('files', file);
+      // 大文件会自动切成 8MB 分片（见 lib/api-client uploadFile）：
+      // 本站后端允许 500MB，但 Cloudflare 会把大于 100MB 的请求体在边缘挡掉，
+      // 切片后每片 8MB，任何一层代理都不会再返回 413。
+      const uploaded = await uploadFiles(selected, {
+        onProgress: (ratio) => setUploadProgress(Math.max(1, Math.round(ratio * 100))),
       });
 
-      setUploadProgress(50);
-      const res = await fetch('/api/upload', {
-        method: 'POST',
-        headers: authHeaders(),
-        body: formData,
-      });
-
-      // 413 / 5xx 可能是空响应体，先安全解析再给提示
-      const data = await res.json().catch(() => null);
+      const effectiveTitle = applyAutoTitle(selected);
+      onMediaListChange([...mediaList, ...uploaded], effectiveTitle, 'upload');
       setUploadProgress(100);
-
-      if (data?.success && data.files) {
-        const effectiveTitle = applyAutoTitle(selected);
-        onMediaListChange([...mediaList, ...data.files], effectiveTitle, 'upload');
-      } else if (res.status === 401) {
-        setUploadError('上传前请先登录账号。');
-      } else if (res.status === 413) {
-        // 413 有两个来源，必须分开解释：
-        //   1) 后端（JSON，带 error/message）—— 真的是超过了 app.upload.max-file-size-mb；
-        //   2) 前置 CDN / Nginx（HTML 错页，解析不出 body）—— 请求压根没到后端。
-        // 旧写法在第二种情况下也显示「超过 500MB 上限」，于是 253MB 的视频被提示
-        // 「超过 500MB」，看起来自相矛盾。现在按 body 能否解析来区分。
-        const backendSays = data?.error || data?.message;
-        const sizeText = selected[0] ? `当前文件 ${formatMB(selected[0].size)}。` : '';
-        setUploadError(
-          backendSays ||
-            `上传在到达服务器之前就被前置代理拦下了（HTTP 413）。${sizeText}` +
-              '常见原因是 Cloudflare 的请求体上限：免费 / Pro 100MB、Business 200MB —— ' +
-              '它和本站 500MB 的上传上限不是一回事。请先压缩到该上限以内，' +
-              '或让上传走一个未开启代理的子域 / 改成分片上传。'
-        );
-      } else if (res.status === 429) {
-        setUploadError(data?.message || '上传过于频繁，请稍等一分钟再试。');
-      } else {
-        setUploadError(data?.error || data?.message || `上传失败（HTTP ${res.status}）`);
-      }
     } catch (err) {
-      console.error('Upload error:', err);
-      // 走到这里说明请求根本没拿到响应（断网 / 服务重启 / 连接被重置）
-      setUploadError(
-        '上传请求中断：请检查网络连接、确认后端服务正常运行后重试；大文件请优先使用有线网络或压缩后再传。'
-      );
+      // 网络 / 413 / 429 / 业务校验的文案都在 api-client 里分好类了，这里直接展示
+      if (err instanceof ApiError) {
+        setUploadError(err.message);
+      } else {
+        console.error('Upload error:', err);
+        // 走到这里说明请求根本没拿到响应（断网 / 服务重启 / 连接被重置）
+        setUploadError(
+          '上传请求中断：请检查网络连接、确认后端服务正常运行后重试；大文件请优先使用有线网络或压缩后再传。'
+        );
+      }
     } finally {
       setTimeout(() => {
         setUploadProgress(null);
@@ -436,9 +410,12 @@ export const ContentForm: React.FC<ContentFormProps> = ({
           {uploadProgress !== null && (
             <div className="flex flex-col gap-1.5">
               {uploadingName && (
-                <div className="flex items-center gap-1.5 text-xs text-slate-500">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600" aria-hidden="true" />
-                  正在上传 {uploadingName}...
+                <div className="flex items-center justify-between gap-1.5 text-xs text-slate-500">
+                  <span className="flex items-center gap-1.5">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600" aria-hidden="true" />
+                    正在上传 {uploadingName}...
+                  </span>
+                  <span className="tabular-nums font-medium text-slate-600">{uploadProgress}%</span>
                 </div>
               )}
               <div className="w-full bg-slate-100 rounded-full h-2 overflow-hidden">

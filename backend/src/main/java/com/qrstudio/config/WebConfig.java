@@ -35,9 +35,12 @@ public class WebConfig implements WebMvcConfigurer {
                 .addPathPatterns("/api/**")
                 .excludePathPatterns("/api/uploads/**");
 
-        // 限流必须排在鉴权之后：用户维度的 key 来自 AuthInterceptor 写入的 UserContext
+        // 限流必须排在鉴权之后：用户维度的 key 来自 AuthInterceptor 写入的 UserContext。
+        // 分片上传只限「开会话」（/api/upload/chunk/init）这一步：一次会话的体量已经由
+        // 声明的 fileSize 卡死在 500MB 以内，限住 init 就等于限住了总量；
+        // 而每一片都过桶的话，30 次/分钟根本传不完一个 500MB 的文件（要 63 片）。
         registry.addInterceptor(uploadRateLimitInterceptor)
-                .addPathPatterns("/api/upload")
+                .addPathPatterns("/api/upload", "/api/upload/chunk/init")
                 .excludePathPatterns("/api/uploads/**");
     }
 

@@ -75,7 +75,7 @@
 | 数据库 | MySQL 8（utf8mb4） |
 | 二维码引擎 | `qr-code-styling`（定制 UTF-8 字节流编码）, `@zxing/library` |
 | 服务端动图渲染 | Java2D（AWT）+ **ffmpeg 4.4+**（两遍调色板编码，抽帧参数按版本自适应）, ZXing `core` 3.5.3（扫码验证） |
-| 文件存储 | 本地磁盘卷 + SHA-256 内容哈希去重，支持 HTTP 206 分片播放 |
+| 文件存储 | 本地磁盘卷 + SHA-256 内容哈希去重，支持 HTTP 206 分片播放；上传侧支持 8MB 分片（大文件不再受 CDN 请求体上限约束） |
 | 部署 | 服务级多阶段 Dockerfile + Docker Compose（mysql + backend + frontend） |
 
 > 代码仓库已拆分为前后端两个独立模块：`frontend/`（Next.js）与 `backend/`（Spring Boot）。
@@ -244,7 +244,12 @@ server {
 前端拿不到后端那句「文件超过 xxxMB」，只能显示兜底文案 —— 看起来就像
 「253MB 超过了 500MB 上限」，其实两层上限不是同一个东西。
 
-三种绕法，按改造成本从低到高：
+**这一层已经不用你操心了。** 从 2026-11-29 起，前端默认走**分片上传**：超过 8MB 的文件
+自动切成 8MB 一片，逐片 `PUT /api/upload/chunk`，服务端合并校验后按 SHA-256 去重落盘。
+8MB 远低于上表所有套餐的上限，所以 **500MB 的视频在开着 Cloudflare 代理的域名上也能传完**，
+Nginx 的 `client_max_body_size` 同样不再是瓶颈（它只需大于 8MB，按 520M 配着即可）。
+
+如果将来要把片调大、或换成别的代理，还有三种备用手段（成本从低到高）：
 
 1. **压缩到上限以内**（最省事）：
    ```bash
@@ -254,8 +259,8 @@ server {
    253MB 的 4K 素材通常能压到 30~60MB，画质在手机上看不出差别。
 2. **上传走未代理的子域**：另开一个 `upload.yourdomain.com`，DNS 记录设为灰云
    （DNS only）直连源站，前端上传指向它，并在后端 CORS 放行该 Origin。
-3. **分片上传**：前端把文件切片（每片 < 100MB）逐片 POST，后端按序合并 ——
-   不依赖任何代理的上限，改造量中等，但要处理断点续传与临时文件清理。
+3. **调整分片策略**：`frontend/src/lib/api-client.ts` 的 `CHUNK_SIZE` 与后端
+   `ChunkedUploadService.CHUNK_SIZE` 必须同时改 —— 只改一边会立刻收到「分片大小不符」400。
 
 ---
 

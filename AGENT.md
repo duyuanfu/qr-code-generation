@@ -792,7 +792,11 @@ brief 的 0.42 / 0.30 是浅底素材上的结论。换到「白底 + 深色主�
 | POST | `/api/auth/logout` | 匿名 | 清 Cookie |
 | POST | `/api/qr/dynamic` | 可能需付费 | 创建活码，返回 `{id, shortCode}` |
 | GET | `/api/qr/dynamic/{shortCode}` | 公开 | 落地页取数，**副作用：写一条 scan_log** |
-| POST | `/api/upload` | 公开 | 多文件上传，见 §7 |
+| POST | `/api/upload` | 公开 | 多文件上传（≤ 8MB 走这条），见 §8 |
+| POST | `/api/upload/chunk/init` | 登录 | 分片上传开会话：`{fileName, fileSize, contentType}` → `{uploadId, chunkSize, totalChunks}` |
+| PUT | `/api/upload/chunk` | 登录 | 传一片：query `uploadId` + `index`，body 是裸字节（`application/octet-stream`） |
+| POST | `/api/upload/chunk/complete` | 登录 | 合并分片，返回结构与 `/api/upload` 一致 |
+| DELETE | `/api/upload/chunk` | 登录 | 放弃上传，立刻回收磁盘 |
 | GET | `/api/payment/config` | 公开 | `{ payment, pricing, paymentQrs }`：收款提示 + 全量价目（含 `includedSizeMb` / `stepSizeMb` / `stepPrice` / `validMonths`）+ 各渠道收款码（按 `sortOrder`） |
 | POST | `/api/order/create` | 登录 | 建单，body `{ actionType, contentType, mediaUrls }`；`actionType` ∈ `dynamic_qr` / `static_export` / `gif_export`，`contentType` 缺省时 `dynamic_qr` 直接 400（定不了价） |
 | GET | `/api/order/status/{id}` | 本人/管理员 | 付费墙轮询用 |
@@ -873,6 +877,11 @@ brief 的 0.42 / 0.30 是浅底素材上的结论。换到「白底 + 深色主�
 多实例部署时需要把 `tryAcquire` 换成 Redis 实现，**接口形态不用变**。
 IP 取自 `X-Forwarded-For` 第一段（经 Next rewrites 转发后 `remoteAddr` 恒为前端服务器），回退 `X-Real-IP` / `remoteAddr`。
 
+> 分片接口只限「开会话」（`/api/upload/chunk/init`）这一步，逐片上传不过桶。
+> 因为一次会话的体量已被声明的 `fileSize` 卡在 500MB 内，限住 init 等于限住总量；
+> 反过来，若每片都过 30 次/分钟的桶，500MB（63 片）根本传不完 —— 这是容易被当成
+> 「限流把上传打死了」的一个坑。
+
 然后才是内容校验，分三段走，顺序绝不能乱：**元信息（体积/后缀/敏感词）→ 文件头 64 字节 → 流式落盘时按真实字节二次卡上限**。
 
 1. `validateMeta`：体积上限 `app.upload.max-file-size-mb`（默认 **500MB**，`UPLOAD_MAX_FILE_SIZE_MB` 可覆盖）+ 扩展名黑白名单 + 文件名敏感词。这一步是常量开销，**在读了 1 个字节之前**就能把绝大多数坏请求挡掉。
@@ -886,6 +895,37 @@ IP 取自 `X-Forwarded-For` 第一段（经 Next rewrites 转发后 `remoteAddr`
 > 视频这块踩过坑：最早只写死 `.mp4`，但 iOS 直出 `.mov`、录屏工具出 `.webm`，UI 上却宣称"支持视频"——用户传上来就报"格式不支持"。现在 `.mov`/`.m4v` 走 `ftyp` 嗅探（它们和 mp4 同属 ISO BMFF，只改扩展名不改内容），`.webm` 单独认 EBML 头。
 
 通过后按 **SHA-256 内容哈希**命名落盘（`app.upload.dir`，默认 `data/uploads`），同哈希文件直接复用，实现秒传去重。
+
+#### 分片上传（`upload` 包：`ChunkUploadController` + `ChunkedUploadService`）
+
+**为什么有它**：后端自己允许 500MB，但请求要先过 Cloudflare，而 CF 按套餐把单请求体卡在
+100MB（Free/Pro）、200MB（Business），超了在边缘直接回 413、请求根本到不了 Spring。
+把文件切成 **8MB** 一片之后，任何一层代理的上限都不再相干 —— 253MB 的视频现在能正常传完。
+
+| 端点 | 作用 |
+|---|---|
+| `POST /api/upload/chunk/init` | 复用 `FileValidator.validateMeta` 校验文件名/大小/扩展名，建会话目录，返回 `{uploadId, chunkSize, totalChunks}` |
+| `PUT /api/upload/chunk?uploadId=&index=` | body 是裸字节（`application/octet-stream`），不走 multipart，按 `%06d.part` 落盘 |
+| `POST /api/upload/chunk/complete` | 逐片核对 → 顺序拼接 + 增量 SHA-256 → 与一次性上传同一套去重落盘 |
+| `DELETE /api/upload/chunk?uploadId=` | 放弃上传，立刻删目录 |
+
+磁盘布局：`{uploadDir}/.chunks/{uploadId}/{meta.properties, 000000.part, 000001.part…}`，
+合并完成的成品落到 `{uploadDir}/{sha256}{ext}`，与一次性上传共用去重规则。
+
+设计要点（都是踩过或容易踩的）：
+
+- **每片独立成文件，不追加到同一个文件**：前端默认 3 路并发，追加需要外部锁；更麻烦的是任一连接断开都会留下「中间缺一段」的脏文件，事后无法定位缺哪儿。独立文件后，缺片能精确报出序号，重传只补那一片。
+- **分片大小严格校验**（`data.length == min(8MB, fileSize - index*8MB)`）：既挡坏请求，也保证合并后的字节数必然等于声明值。
+- **写入幂等**：同一片重传直接覆盖，客户端重试不用先清理。
+- **会话能跨进程恢复**：`meta.properties` 落在分片目录里，后端重启后 `requireSession` 从磁盘恢复，用户不必重传已传的部分。
+- **防路径穿越**：`uploadId` 必须匹配 `^[0-9a-f]{32}$`，否则直接 410 —— 拼路径之前先卡格式。
+- **错误码要分三档**：400（参数错）/ 409（缺片，补传即可）/ 410（会话过期，只能整体重来）。前端据此决定「重试单片」还是「重新开始」。
+- **定时清理**：`@Scheduled` 每天 04:20 删掉超过 24 小时仍未完成的分片目录，用户关页面/断网留下的半截数据不能一直占盘。
+
+前端对应 `lib/api-client.ts` 的 `uploadFile` / `uploadFiles`：≤ 8MB 走一次性 `POST /api/upload`，
+更大的自动切片，进度用 `XMLHttpRequest.upload.onprogress`（`fetch` 没有上传进度），
+单片失败重试 3 次（只重试网络错误与 5xx，4xx 直接抛给上层）。
+`CHUNK_SIZE` 前后端必须一致 —— 只改一边会立刻收到「分片大小不符」400。
 
 #### 大文件上传的两个必踩坑
 
@@ -921,7 +961,9 @@ CF 的**单请求体上限按套餐**：Free 100MB / Pro 100MB / Business 200MB 
 「文件超过 500MB 上限」的 JSON 也不会出现 —— 用户看到的是前端兜底文案，
 最容易误判成「253MB 超过了 500MB」。
 判断方法：`curl -sI https://<域名>/ | findstr /i server`，如果是 `cloudflare` 就先怀疑它。
-绕法：压缩到 100MB 以内 / 上传走灰云子域 / 改分片上传（见 README「前置 CDN 会先于 Nginx 拦下大文件」）。
+三种绕法：压到 100MB 以内最省事；上传走灰云子域直连源站；改分片上传。
+**2026-11-29 已实现第三种**（`upload` 包，8MB 一片），所以现在前两种只是备选，
+不必再要求用户先压视频。
 
 响应结构与其它接口不同（前端 `ContentForm` 依赖此形状，改动需同步）：
 
@@ -930,7 +972,8 @@ CF 的**单请求体上限按套餐**：Free 100MB / Pro 100MB / Business 200MB 
 ```
 
 失败时同样是裸结构（`{ "success": false, "error": "..." }`），限流 429 走 `Result` 包装里的 `message`，
-前端两处上传入口（`ContentForm`、`api-client.uploadSingleFile`）都对 401 / 429 单独给了文案，改错误处理时别只改一处。
+前端所有上传入口最终都收敛到 `api-client.uploadFile` 一个函数（`ContentForm` 用 `uploadFiles`、
+GIF 素材与收款码用 `uploadSingleFile`），401/413/429 的分类文案只在这一处，改错误处理时别再多头维护。
 
 `WebConfig` 把 `/uploads/**` 映射到该目录，支持 Range 分片（视频拖动进度条）。
 

@@ -912,6 +912,16 @@ spring:
 `body` 里 `error` 和 `message` 都给，是因为上传接口失败时前端读 `error`（裸结构），而通用 `Result` 封装读 `message`。少给一个就有一边显示空白。
 
 **坑 2：反向代理有可能替你截断。** 前面若有 nginx，`client_max_body_size` 必须同步放大，否则 413 会由 nginx 直接返回 HTML 错误页，前端 `res.json()` 解析失败。
+`nginx.conf.example` 里长期残留着旧版（上传上限还是 100MB 的时代）的 `client_max_body_size 100M`，
+2026-11-29 已改成 `520M` —— 用它建站的话，100~500MB 的视频会全部 413。
+
+**坑 3：Cloudflare 比 nginx 更靠前，而且上限低得多。** 生产站 `Server: cloudflare`，
+CF 的**单请求体上限按套餐**：Free 100MB / Pro 100MB / Business 200MB / Enterprise 最高 5GB。
+超了由边缘直接回 413（HTML），请求**根本到不了 nginx 和后端**，所以后端那句
+「文件超过 500MB 上限」的 JSON 也不会出现 —— 用户看到的是前端兜底文案，
+最容易误判成「253MB 超过了 500MB」。
+判断方法：`curl -sI https://<域名>/ | findstr /i server`，如果是 `cloudflare` 就先怀疑它。
+绕法：压缩到 100MB 以内 / 上传走灰云子域 / 改分片上传（见 README「前置 CDN 会先于 Nginx 拦下大文件」）。
 
 响应结构与其它接口不同（前端 `ContentForm` 依赖此形状，改动需同步）：
 

@@ -171,8 +171,19 @@ export const ContentForm: React.FC<ContentFormProps> = ({
       } else if (res.status === 401) {
         setUploadError('上传前请先登录账号。');
       } else if (res.status === 413) {
+        // 413 有两个来源，必须分开解释：
+        //   1) 后端（JSON，带 error/message）—— 真的是超过了 app.upload.max-file-size-mb；
+        //   2) 前置 CDN / Nginx（HTML 错页，解析不出 body）—— 请求压根没到后端。
+        // 旧写法在第二种情况下也显示「超过 500MB 上限」，于是 253MB 的视频被提示
+        // 「超过 500MB」，看起来自相矛盾。现在按 body 能否解析来区分。
+        const backendSays = data?.error || data?.message;
+        const sizeText = selected[0] ? `当前文件 ${formatMB(selected[0].size)}。` : '';
         setUploadError(
-          data?.error || data?.message || `文件超过 ${MAX_UPLOAD_MB}MB 上限，请压缩后重试。`
+          backendSays ||
+            `上传在到达服务器之前就被前置代理拦下了（HTTP 413）。${sizeText}` +
+              '常见原因是 Cloudflare 的请求体上限：免费 / Pro 100MB、Business 200MB —— ' +
+              '它和本站 500MB 的上传上限不是一回事。请先压缩到该上限以内，' +
+              '或让上传走一个未开启代理的子域 / 改成分片上传。'
         );
       } else if (res.status === 429) {
         setUploadError(data?.message || '上传过于频繁，请稍等一分钟再试。');

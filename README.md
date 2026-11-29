@@ -229,6 +229,34 @@ server {
    - 发送域名：`$host`
 3. 在站点配置文件中增加 `client_max_body_size 520M;`（与后端 500MB 上限对齐），并一键申请 Let's Encrypt SSL 证书启用 HTTPS。
 
+#### ⚠️ 前置 CDN 会先于 Nginx 拦下大文件
+
+如果域名开着 Cloudflare（或任何 CDN）代理，**上传请求体上限由它决定**，Nginx 的
+`client_max_body_size` 根本轮不到生效：
+
+| Cloudflare 套餐 | 单请求体上限 |
+|---|---|
+| Free / Pro | **100MB** |
+| Business | **200MB** |
+| Enterprise | 最高 5GB（Network → Maximum Upload Size 可自行上调） |
+
+超过时 CF 边缘直接返回 `413 Request entity too large`，响应体是 HTML 不是 JSON，
+前端拿不到后端那句「文件超过 xxxMB」，只能显示兜底文案 —— 看起来就像
+「253MB 超过了 500MB 上限」，其实两层上限不是同一个东西。
+
+三种绕法，按改造成本从低到高：
+
+1. **压缩到上限以内**（最省事）：
+   ```bash
+   ffmpeg -i input.mp4 -c:v libx264 -crf 26 -preset slow \
+          -vf "scale='min(1080,iw)':-2" -c:a aac -b:a 128k output.mp4
+   ```
+   253MB 的 4K 素材通常能压到 30~60MB，画质在手机上看不出差别。
+2. **上传走未代理的子域**：另开一个 `upload.yourdomain.com`，DNS 记录设为灰云
+   （DNS only）直连源站，前端上传指向它，并在后端 CORS 放行该 Origin。
+3. **分片上传**：前端把文件切片（每片 < 100MB）逐片 POST，后端按序合并 ——
+   不依赖任何代理的上限，改造量中等，但要处理断点续传与临时文件清理。
+
 ---
 
 ## 📱 手机扫码与落地页说明

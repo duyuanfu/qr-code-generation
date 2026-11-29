@@ -8,8 +8,11 @@ server {
     # 强制跳转 HTTPS（可选）
     # return 301 https://$host$request_uri;
 
-    # 允许上传大文件（如高清视频与资料），建议设置为 100M 或以上
-    client_max_body_size 100M;
+    # 允许上传大文件（如高清视频与资料）。
+    # 必须 ≥ 后端 UPLOAD_MAX_FILE_SIZE_MB（默认 500MB）+ multipart 开销，否则 413 由 Nginx
+    # 直接返回 HTML 错页、前端解析不到 JSON，只能显示一句不准确的兜底文案。
+    # 原来的 100M 是旧版（上传上限 100MB 时代）的遗留值，会让 100~500MB 的视频全部失败。
+    client_max_body_size 520M;
 
     location / {
         # 对应 docker-compose.yml 暴露的宿主机端口（默认 3001）

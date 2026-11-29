@@ -217,6 +217,12 @@ public class ChunkedUploadService {
         }
 
         File tempFile = null;
+        // 视频/附件卡片在前端靠 type 前缀选图标（item.type.startsWith('video')），
+        // null 会直接抛异常，所以这里兜一个底
+        String contentType = session.contentType() == null || session.contentType().isBlank()
+                ? "application/octet-stream"
+                : session.contentType();
+
         try {
             // 2. 头部嗅探：拿第一片的前 64 字节做魔数校验，挡住「改扩展名伪装」
             byte[] header = readHeader(chunkFile(uploadId, 0));
@@ -251,7 +257,7 @@ public class ChunkedUploadService {
                     session.fileName(),
                     "/uploads/" + hash + ext,
                     session.fileSize(),
-                    session.contentType());
+                    contentType);
             completed.put(uploadId, new Completed(stored, System.currentTimeMillis()));
             return stored;
         } catch (IOException e) {

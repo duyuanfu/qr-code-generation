@@ -1,7 +1,6 @@
 package com.qrstudio.controller;
 
 import com.qrstudio.common.FileValidator;
-import com.qrstudio.upload.Mp4Faststart;
 import com.qrstudio.upload.VideoCompat;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
@@ -24,10 +23,10 @@ public class UploadController {
 
     private final FileValidator fileValidator;
 
-    /** 短视频（<4MB，走一次性上传）同样要修 moov，否则手机上一样黑屏 */
-    private final Mp4Faststart mp4Faststart;
-
-    /** 一次性上传同样要做 H.265 → H.264 兼容，否则小体积 iPhone 视频在微信里照样黑屏 */
+    /**
+     * 上传完成后的媒体后处理：moov 前置 + H.265 转 H.264。
+     * 两件事都在后台队列里跑，不阻塞这次上传的响应（见 VideoCompat 类注释）。
+     */
     private final VideoCompat videoCompat;
 
     @Value("${app.upload.dir:data/uploads}")
@@ -91,19 +90,13 @@ public class UploadController {
                 if (targetFile.exists()) {
                     Files.deleteIfExists(tempFile.toPath());
                 } else {
-                    // 视频若把 moov 排在 mdat 之后，手机端会一直黑屏等整包下载（见 Mp4Faststart）
-                    if (mp4Faststart.supports(ext) && !mp4Faststart.moovAtFront(tempFile)) {
-                        File fixed = mp4Faststart.rewrite(tempFile, uploadDir, ext);
-                        if (fixed != null) {
-                            Files.deleteIfExists(tempFile.toPath());
-                            tempFile = fixed;
-                        }
-                    }
                     Files.move(tempFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
                 }
                 tempFile = null;
 
-                // H.265 在微信 X5 / 小米浏览器上无法解码，后台排一次转码（不阻塞响应）
+                // 5. moov 前置与 H.265 转码一并交给后台：一次性上传虽然都是 4MB 以内的小文件，
+                //    但同一条队列既保证串行（两个 ffmpeg 不会同时读写同一文件），
+                //    也让这里不必为「修复是否拖慢上传」分心
                 videoCompat.submitIfNeeded(targetFile, ext);
 
                 Map<String, Object> item = new LinkedHashMap<>();

@@ -34,7 +34,7 @@ import java.util.stream.Stream;
  *
  * <p><b>为什么要有这个类：</b>本站后端自己允许 500MB，但请求要先过 Cloudflare，
  * 而 CF 的单请求体上限按套餐死卡在 100MB（Free/Pro）、200MB（Business），
- * 超了就在边缘返回 413，请求根本到不了 Spring。把大文件切成 8MB 一片后，
+ * 超了就在边缘返回 413，请求根本到不了 Spring。把大文件切成 4MB 一片后，
  * 每一片都远低于任何一层代理的上限，整条链路上就不再存在「文件太大」这回事。
  *
  * <p><b>磁盘布局</b>（{@code {app.upload.dir}} 下面）：
@@ -45,7 +45,7 @@ import java.util.stream.Stream;
  *   up-xxxx.part → {sha256}{ext}         合并完成后落在正式目录，与一次性上传同一套去重规则
  * </pre>
  *
- * <p><b>为什么不直接边收边追加到同一个文件：</b>并发上传时（前端默认 3 路并发）
+ * <p><b>为什么不直接边收边追加到同一个文件：</b>并发上传时（前端默认 2 路并发）
  * 多线程追加同一个文件需要外部锁，且任一连接断开都会留下「中间缺一段」的脏文件、
  * 事后无法判断缺的是哪一段。每片独立成文件后，缺片可以精确报出序号，重传只补那一片。
  */
@@ -78,10 +78,7 @@ public class ChunkedUploadService {
 
     private final FileValidator fileValidator;
 
-    /** 合并后的视频若 moov 在尾部，交给它重封装一份可边下边播的副本 */
-    private final Mp4Faststart mp4Faststart;
-
-    /** H.265（iPhone 默认格式）在微信/小米浏览器上放不了，交给它在后台转 H.264 */
+    /** 上传完成后的媒体后处理（moov 前置 + H.265 转 H.264），全部在后台队列里跑 */
     private final VideoCompat videoCompat;
 
     @Value("${app.upload.dir:data/uploads}")
@@ -278,25 +275,16 @@ public class ChunkedUploadService {
             if (targetFile.exists()) {
                 Files.deleteIfExists(tempFile.toPath());
             } else {
-                // 5. 手机拍的 mp4（尤其 iPhone）常把 moov 排在 mdat 之后。桌面浏览器会跳到
-                //    文件末尾读索引，微信 X5 / 部分安卓不会 —— 只能整包下完才出第一帧，
-                //    253MB 的视频在手机上就是「一直黑屏转圈」。落盘前顺手把索引前置。
-                //    注意：修复失败只会退回原文件，绝不让一次成功的上传失败。
-                if (mp4Faststart.supports(ext) && !mp4Faststart.moovAtFront(tempFile)) {
-                    File fixed = mp4Faststart.rewrite(tempFile, uploadDir, ext);
-                    if (fixed != null) {
-                        Files.deleteIfExists(tempFile.toPath());
-                        tempFile = fixed;
-                    }
-                }
                 Files.move(tempFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
             tempFile = null;
 
-            // 6. 编码兼容：iPhone 默认录的 H.265 在微信 / 小米浏览器上放不出来，
-            //    这一步只提交后台任务立即返回 —— 242MB 转码要几分钟，同步做必被
-            //    Cloudflare 的 100 秒超时掐成 524。去重命中时也要提交：
-            //    上一次可能转了但失败，或者根本还没轮到这个文件。
+            // 5. moov 前置与 H.265 转码都交给后台队列（这一步立即返回）。
+            //    两件事都不便宜：转码几分钟，moov 前置也要把整个文件读一遍再写一遍。
+            //    同步做必然撞上 Cloudflare 的 100 秒超时（524），而客户端会因此重试
+            //    complete —— 一次已经成功的上传被放大成失败。文件已在正式路径上，
+            //    后台原地修复即可，URL 不变。
+            //    去重命中时也要提交：上一次可能还没轮到，或者上次处理失败了。
             videoCompat.submitIfNeeded(targetFile, ext);
 
             discardChunks(uploadId); // 分片目录已经没用了，合并成功就立刻清掉

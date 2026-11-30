@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -29,7 +30,9 @@ import java.util.concurrent.TimeUnit;
  *
  * <p><b>代价</b>：{@code -c copy} 不重编码，纯磁盘拷贝，253MB 实测几秒；
  * 且只在「首次落盘 + 需要修」时才跑一次，去重命中时直接跳过。
- * 失败一律降级为「保留原文件」，绝不因为起播优化把一次成功的上传判死。
+ * 它运行在 {@link VideoCompat} 的后台单线程队列里（{@link #fixInPlace}），
+ * 不占用上传请求 —— 见该方法的注释。失败一律降级为「保留原文件」，
+ * 绝不因为起播优化把一次成功的上传判死。
  */
 @Slf4j
 @Component
@@ -45,7 +48,8 @@ public class Mp4Faststart {
      * 重封装超时。
      *
      * <p>比 GIF 的 90 秒宽：这里要读+写一整个 500MB 文件，机械盘上确实可能慢。
-     * 但也必须有个上界 —— 卡死的 ffmpeg 会占住 complete 请求，让整次上传看起来挂住。
+     * 但也必须有个上界 —— 卡死的 ffmpeg 会一直占着后台那条单线程队列，
+     * 后面排队的视频就永远轮不到（上传本身已经返回，不受影响）。
      */
     private static final long TIMEOUT_SECONDS = 180;
 
@@ -164,6 +168,43 @@ public class Mp4Faststart {
             if (logFile != null) {
                 deleteQuietly(logFile);
             }
+        }
+    }
+
+    /**
+     * 原地把 moov 挪到文件头（后台后处理用）。
+     *
+     * <p><b>为什么是「后台」：</b>重封装是 {@code -c copy}，不重编码，200MB 大约一两秒；
+     * 但它要读完整份再写一份，磁盘忙的时候可能拖到几十秒。以前它挂在 {@code complete}
+     * 请求里同步做，而这个请求要过 Cloudflare —— 源站 100 秒没响应就是 524，
+     * 客户端随即重试 complete，一次已经成功的上传反而被放大成失败。
+     * 现在落盘即返回，修复交给 {@link VideoCompat} 的单线程队列原地做，URL 不变。
+     *
+     * @return {@code true} 表示「文件现在已经是可边下边播的状态」，
+     *         包括本来就不需要处理的情况（moov 已在头、或不是 mp4 容器）；
+     *         {@code false} 表示这次没修成，调用方应保留原文件且<b>不要</b>打「已完成」标记，
+     *         这样下次扫描还能重试。
+     */
+    public boolean fixInPlace(File file, String ext) {
+        if (!supports(ext)) {
+            return true;
+        }
+        if (moovAtFront(file)) {
+            return true;
+        }
+        File fixed = rewrite(file, file.getParentFile(), ext);
+        if (fixed == null) {
+            return false;
+        }
+        try {
+            // 必须原地覆盖：文件名是内容哈希，URL 已经写进数据库和印出去的二维码，
+            // 换名字等于让所有已派发的码失效
+            Files.move(fixed.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            return true;
+        } catch (IOException e) {
+            log.warn("faststart 覆盖原文件失败 {}: {}", file.getName(), e.getMessage());
+            deleteQuietly(fixed);
+            return false;
         }
     }
 

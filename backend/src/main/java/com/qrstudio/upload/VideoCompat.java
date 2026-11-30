@@ -1,6 +1,7 @@
 package com.qrstudio.upload;
 
 import jakarta.annotation.PreDestroy;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -22,28 +23,36 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 把 H.265（HEVC）视频转成 H.264（AVC），让微信 / 安卓浏览器能播。
+ * 上传完成后的媒体后处理：H.265 → H.264 转码，以及 mp4 的 moov 前置。
  *
- * <p><b>为什么必须做：</b>iPhone 默认「高效」格式录出来的是 HEVC，桌面 Chrome、Safari
+ * <p><b>为什么必须做（转码）：</b>iPhone 默认「高效」格式录出来的是 HEVC，桌面 Chrome、Safari
  * 都能放，但微信 X5 内核与相当一部分 MIUI / 国产浏览器<b>不具备 HEVC 解码能力</b>
  * （专利授权问题，不是性能问题），表现就是黑屏、一直转圈、或「无法播放此视频」。
  * 客户端换浏览器没用，唯一的解法是服务端把编码换成 H.264 —— 这是所有移动端的交集。
  *
- * <p><b>为什么不放在上传请求里同步做：</b>242MB 1080p 视频用 veryfast 转码要几分钟，
- * 同步做必然被 Cloudflare 的 100 秒超时掐断（524），上传成功反而变成失败。
- * 因此这里只做「提交任务」，立即返回；转码在后台单线程队列里跑，跑完
- * <b>原地替换</b>同名文件 —— 数据库里的 URL 不用动，也不需要通知任何人。
+ * <p><b>为什么必须做（moov）：</b>手机拍摄的 mp4 常把索引排在文件末尾，微信 / 安卓不会
+ * 跳到末尾去读，只能整包下完才出第一帧，几百 MB 的视频在手机上就是一直黑屏，见 {@link Mp4Faststart}。
+ *
+ * <p><b>为什么都放在后台：</b>转码 242MB 要几分钟；moov 前置虽然只是 {@code -c copy}，
+ * 也要读完整份再写一份。这两件事挂在 {@code complete} 请求里同步做，必然撞上
+ * Cloudflare 的「源站 100 秒无响应 → 524」，客户端随即重试 —— 一次成功的上传
+ * 被放大成失败。因此这里只做「提交任务」，立即返回；两件事都在同一个后台单线程队列里
+ * 串行完成，跑完<b>原地替换</b>同名文件 —— 数据库里的 URL 不用动，也不需要通知任何人。
+ *
+ * <p>放在同一个队列里而不是各开一个线程池，是因为它们操作的是同一个文件：
+ * 两个 ffmpeg 同时读写同一份字节，轻则白费 CPU，重则互相覆盖。串行反而更快、更安全。
  *
  * <p><b>幂等与防重试：</b>
  * <ul>
- *   <li>{@code xxx.mp4.h264} 标记文件 = 已经确认是 H.264（或已转码完成），永不再碰</li>
- *   <li>{@code xxx.mp4.h265-failed} 标记 = 转过一次但失败，不再无限重试（避免 CPU 打满）</li>
+ *   <li>{@code xxx.mp4.h264} 标记文件 = 已经处理过（编码兼容且索引已前置），永不再碰</li>
+ *   <li>{@code xxx.mp4.h265-failed} 标记 = 转码试过但失败，不再无限重试（避免 CPU 打满）</li>
  * </ul>
  *
- * <p><b>失败一律降级</b>：转码失败就保留原 HEVC 文件，绝不影响一次已经成功的上传。
+ * <p><b>失败一律降级</b>：转码 / 重封装失败就保留原文件，绝不影响一次已经成功的上传。
  */
 @Slf4j
 @Component
+@RequiredArgsConstructor
 public class VideoCompat {
 
     /** 只有这些容器需要/能转。webm、mkv 不在此列（浏览器原生支持 VP9/AV1） */
@@ -78,6 +87,9 @@ public class VideoCompat {
      */
     private static final String SCALE_FILTER =
             "scale='if(gt(iw,ih),min(1920,iw),-2)':'if(gt(iw,ih),-2,min(1920,ih))'";
+
+    /** moov 前置：与转码共用同一条串行队列，避免两个 ffmpeg 同时读写同一个文件 */
+    private final Mp4Faststart mp4Faststart;
 
     @Value("${app.gif.ffmpeg:ffmpeg}")
     private String ffmpegPath = "ffmpeg";
@@ -286,8 +298,16 @@ public class VideoCompat {
                 return false;
             }
             if (WEB_SAFE.contains(codec)) {
-                touch(marker(file, MARKER_OK));
-                log.debug("视频编码 {} 已兼容移动端，跳过：{}", codec, name);
+                // 编码本来就兼容，只剩「索引在不在头」这一件事会影响起播。
+                // moov 已在头时 fixInPlace 直接返回 true，等于只花一次 2MB 的读。
+                if (mp4Faststart.fixInPlace(file, ext)) {
+                    touch(marker(file, MARKER_OK));
+                    log.debug("视频编码 {} 已兼容移动端，跳过：{}", codec, name);
+                } else {
+                    // 不打 OK 标记：下次启动扫描、或这个文件被再次上传命中时还会重试一次，
+                    // 而不是永久放弃
+                    log.warn("moov 前置未成功，保持原样待下次重试：{}", name);
+                }
                 return false;
             }
             if (!codec.startsWith("hevc") && !codec.startsWith("h265")) {

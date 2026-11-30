@@ -969,6 +969,12 @@ IP 取自 `X-Forwarded-For` 第一段（经 Next rewrites 转发后 `remoteAddr`
 - **防路径穿越**：`uploadId` 必须匹配 `^[0-9a-f]{32}$`，否则直接 410 —— 拼路径之前先卡格式。
 - **错误码要分三档**：400（参数错）/ 409（缺片，补传即可）/ 410（会话过期，只能整体重来）。前端据此决定「重试单片」还是「重新开始」。
 - **定时清理**：`@Scheduled` 每天 04:20 删掉超过 24 小时仍未完成的分片目录，用户关页面/断网留下的半截数据不能一直占盘。
+- **请求体必须在上传之前卡体积**（`config/ChunkBodyLimitFilter`）：端点用的是 `@RequestBody byte[]`，
+  Spring 会先把**整个请求体**读进堆内存，`writeChunk` 里的长度校验才跑得到 —— 也就是说
+  一个 500MB 的 body 会先被分配 500MB，几个并发就能把堆打爆。Filter 在读取之前判
+  `Content-Length > 2×CHUNK_SIZE` 直接 413；没有 `Content-Length` 的 chunked 请求则把输入流
+  包一层计数器，读到超限立即中断（状态码变成 400，但内存占用同样有界）。
+  **不要把这个校验挪回 Controller** —— 那时内存已经花掉了。
 
 前端对应 `lib/api-client.ts` 的 `uploadFile` / `uploadFiles`：≤ 4MB 走一次性 `POST /api/upload`，
 更大的自动切片，进度用 `XMLHttpRequest.upload.onprogress`（`fetch` 没有上传进度），
@@ -989,21 +995,30 @@ IP 取自 `X-Forwarded-For` 第一段（经 Next rewrites 转发后 `remoteAddr`
 **判据**（`Mp4Faststart.moovAtFront`）：顺 box 链扫前 2MB，遇到 `moov` → 索引在前（不动）；
 遇到 `mdat` → 索引在后（要重封装）。结构异常一律按「已优化」处理，看不懂的文件不动。
 
-**修法**：合并落盘前跑一次 `ffmpeg -c copy -movflags +faststart`，纯拷贝不重编码。
-实测 191MB 耗时约 1.5 秒（整个 `complete` 3.7 秒），落盘结构从
-`ftyp → free → mdat → moov` 变成 `ftyp → moov → free → mdat`，`ffprobe` 首个请求就能读到 duration。
+**修法**：落盘后交给后台队列原地跑一次 `ffmpeg -c copy -movflags +faststart`，纯拷贝不重编码。
+实测 191MB 耗时约 1.5 秒，落盘结构从 `ftyp → free → mdat → moov` 变成
+`ftyp → moov → free → mdat`，`ffprobe` 首个请求就能读到 duration。
+
+**它现在不在请求线程里**（2026-11-30 改）。之前这一步挂在 `complete` 里同步做，超时给了 180 秒 ——
+比 Cloudflare 的「源站 100 秒无响应 → 524」还长，慢盘下会被 CF 先掐断，客户端随即重试 complete，
+一次已经成功的上传反而失败。现在 `complete` 落盘即返回（实测 4.5MB 样本 92ms），
+moov 前置与 H.265 转码都进 [`VideoCompat`](#视频编码h265hevc在微信--小米上根本没法解码videocompat)
+那条**单线程**队列串行做，跑完原地覆盖同名文件，URL 不变。
+代价是上传完成后的头几秒内访问仍可能是未优化的文件 —— 这个窗口比「转码几分钟」小得多，
+且同一份文件只处理一次，可以接受。**不要为了「立刻可用」再把它挪回请求线程。**
 
 几条容易踩的：
 
 - **输出文件名必须带真实容器扩展名**。合并阶段的临时文件叫 `up-xxx.part`，
   若从它身上取扩展名会得到 `.part`，ffmpeg 直接报 `Error initializing the muxer ... Invalid argument`，
   而且它**不会**让上传失败（降级保留原文件），很容易误判成「代码没生效」。扩展名要从原始文件名取。
-- **只在首次落盘时跑**：`targetFile.exists()` 命中去重就直接复用，不重复重封装（实测 2.26s vs 3.73s）。
+- **只在首次落盘时跑**：`targetFile.exists()` 命中去重就直接复用，不重复重封装。
+  去重命中时仍会提交一次后台检查，但 `xxx.mp4.h264` 标记存在时立即返回，不会重复跑 ffmpeg。
 - **失败必须降级**：ffmpeg 缺失、超时（180s）、退出码非 0，一律保留原文件并 `warn`。
-  起播优化不能把一次成功的上传判死。
+  起播优化不能把一次成功的上传判死。失败时**不打** `.h264` 标记，下次启动扫描还能重试。
 - **文件名 hash 的语义变了**：文件名仍是「合并后原始内容」的 SHA-256，但落盘内容是重封装过的，
   所以 `sha256(文件内容) ≠ 文件名`。去重依然正确 —— 同一个原始文件每次上传都得到同一个 hash。
-- **一次性上传路径也要修**：<4MB 的短视频同样可能是手机拍的，`UploadController` 里做了同样的处理。
+- **一次性上传路径同样处理**：<4MB 的短视频也走同一个后台入口，逻辑只有一份。
 
 **存量文件修复**（代码只对「新上传」生效，老文件不会自己变好）。部署后在服务器上执行：
 
@@ -1051,11 +1066,12 @@ ffprobe -v error -select_streams v:0 -show_entries stream=codec_name \
 
 - **必须异步**。242MB/1080p 转码要几分钟，同步做会被 Cloudflare 的 100 秒超时掐成 524，
   「上传成功」反而报错。`submitIfNeeded` 只入队立即返回，单线程串行跑（多线程只会互相抢 CPU）。
-- **幂等靠标记文件**：`xxx.mp4.h264` = 已确认兼容（或是 h264/vp9/av1 无需处理）；
-  `xxx.mp4.h265-failed` = 转过一次但失败，不再无限重试。两个标记存在就完全跳过。
+- **幂等靠标记文件**：`xxx.mp4.h264` = 已确认兼容**且索引已前置**（h264/vp9/av1 也要过一遍 moov 检查，
+  修好才打标记）；`xxx.mp4.h265-failed` = 转过一次但失败，不再无限重试。两个标记存在就完全跳过。
 - **失败一律降级**：ffmpeg 缺失 / 超时（40 分钟）/ 退出码非 0，都保留原 HEVC 文件，绝不删。
 - **存量自动修复**：`@EventListener(ApplicationReadyEvent)` 启动 60 秒后扫一遍上传目录
-  （按体积升序，小的先修），老视频不用人工敲命令。`app.upload.transcode.scan-on-startup=false` 可关。
+  （按体积升序，小的先修），老视频不用人工敲命令。这一步同时补转 H.265 和补前置 moov ——
+  两条路径走的是同一个 `process`。`app.upload.transcode.scan-on-startup=false` 可关。
 - **磁盘峰值翻倍**：转码期间原文件与输出文件共存，500MB 的文件需要 1GB 空闲。
 
 **还有一个坑：`Content-Type: video/mp4;charset=UTF-8`。** `server.servlet.encoding.force: true`

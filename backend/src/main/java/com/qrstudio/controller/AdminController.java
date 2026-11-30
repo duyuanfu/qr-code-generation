@@ -15,6 +15,7 @@ import com.qrstudio.mapper.PaymentConfigMapper;
 import com.qrstudio.mapper.PaymentQrCodeMapper;
 import com.qrstudio.mapper.PricingConfigMapper;
 import com.qrstudio.mapper.UserMapper;
+import com.qrstudio.service.QrPurgeService;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -40,6 +41,9 @@ public class AdminController {
     private final OrderMapper orderMapper;
     private final DynamicQrMapper dynamicQrMapper;
     private final JdbcTemplate jdbcTemplate;
+
+    /** 回收站的彻底删除（DB 记录 + 本地文件），逻辑与引用检查都在这个 service 里 */
+    private final QrPurgeService qrPurgeService;
 
     // ================= 1. 用户管理 =================
     @GetMapping("/users")
@@ -564,14 +568,32 @@ public class AdminController {
         return Result.ok("已恢复到活码列表");
     }
 
+    /**
+     * 从回收站彻底删除：删数据库记录、扫码日志，以及不再被其他活码引用的本地文件。
+     *
+     * <p><b>不可恢复</b>。只接受回收站里的活码 —— 在用的码即使传了 id 也会被跳过，
+     * 前端按钮藏起来不算防护，服务端必须自己拦。
+     */
+    @PostMapping("/dynamic-qrs/{id}/purge")
+    public Result<?> purgeDynamicQr(@PathVariable("id") String id) {
+        if (liteQr(id) == null) {
+            return Result.error(404, "活码不存在");
+        }
+        QrPurgeService.PurgeResult r = qrPurgeService.purge(List.of(id));
+        if (r.purged() == 0) {
+            return Result.error(400, "只有回收站里的活码可以彻底删除，请先移入回收站");
+        }
+        return Result.ok(r.message(), r);
+    }
+
     @Data
     public static class BatchQrRequest {
         private List<String> ids;
-        /** show-brand | hide-brand | delete | restore */
+        /** show-brand | hide-brand | delete | restore | purge */
         private String action;
     }
 
-    /** 批量操作：品牌栏全开/全关、批量入回收站、批量恢复 */
+    /** 批量操作：品牌栏全开/全关、批量入回收站、批量恢复、批量彻底删除 */
     @PostMapping("/dynamic-qrs/batch")
     public Result<?> batchUpdateDynamicQr(@RequestBody BatchQrRequest req) {
         List<String> ids = req.getIds();
@@ -582,6 +604,15 @@ public class AdminController {
             return Result.error(400, "单次最多操作 200 条");
         }
         String action = req.getAction() == null ? "" : req.getAction();
+
+        // purge 不走 update：它要删行、删日志、删文件，逻辑在 service 里
+        if ("purge".equals(action)) {
+            QrPurgeService.PurgeResult r = qrPurgeService.purge(ids);
+            if (r.purged() == 0) {
+                return Result.error(400, "只有回收站里的活码可以彻底删除，请先移入回收站");
+            }
+            return Result.ok(r.message(), r);
+        }
 
         LambdaUpdateWrapper<DynamicQr> update = new LambdaUpdateWrapper<DynamicQr>()
                 .in(DynamicQr::getId, ids)

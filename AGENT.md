@@ -334,7 +334,32 @@ w-max max-w-[calc(100vw-2rem)] -translate-x-1/2
 
 **回收站没有自动过期**，只有 GIF 产物是 7 天（`GifCleanupTask`）。面板上已经把这一点写进
 卡片 hint（「不自动清理，可随时恢复」）和底部说明，避免运营以为「过几天系统会自己清掉」
-而不敢删。真要清理时按 `deleted_at < 90 天` 人工确认后物理删，仍然不要动 `scan_logs`。
+而不敢删。占空间时用下面的「彻底删除」。
+
+##### 彻底删除（`QrPurgeService`）
+
+回收站里每行和批量条都有「彻底删除」，二次确认后执行，**不可恢复**。它删三样东西：
+
+| 对象 | 规则 |
+|---|---|
+| `dynamic_qrs` 行 | 物理 DELETE，不是再改 `deleted_at` |
+| `scan_logs` | `qr_id IN (待删)` 级联删。这是**唯一**允许删扫码日志的地方，软删除路径仍然一条不动 |
+| `{uploadDir}/xxx.mp4` | **先查引用**：除这批待删活码外还有别人引用就保留，连同 `.h264` / `.h265-failed` 标记一起清 |
+
+三道闸门，都是服务端强制的，不依赖前端藏按钮：
+
+1. **只删回收站里的**。在用的码即使被传进 `ids` 也直接跳过，返回 `skipped` 计数。
+   硬删除误触 = 客户物料上的码全线失效，这个防线必须在后端。
+2. **文件先查引用**。用 `SELECT COUNT(*) ... WHERE id NOT IN (待删) AND media_urls LIKE '%文件名%'`。
+   文件名是 64 位 hash，不需要转义 `%`/`_`；不把整表 `media_urls`（每条可能几 MB）读出来做包含判断。
+3. **先提交数据库，再动磁盘**。反过来的话事务回滚会留下「记录还在、文件没了」，
+   比少删一个文件严重。文件删失败（Windows 占用）只 warn，不回滚 —— 留个孤儿交给离线 GC。
+
+`media_urls` 解析失败时按「没有文件」处理：宁可留孤儿，也不能因为一段脏 JSON
+让已经删了一半的事务抛异常。`/uploads/` 之外的地址（外链）一律不碰。
+
+验证脚本（`backend/target/purge-test/PurgeE2E.java`，用完即删）跑过 13 项断言，覆盖：
+共用文件保留 / 无人引用后删除 / 未进回收站被跳过 / 混合批次 / 脏 JSON，全部 PASS。
 
 ##### 每行的「二维码」按钮
 
@@ -831,7 +856,8 @@ brief 的 0.42 / 0.30 是浅底素材上的结论。换到「白底 + 深色主�
 | POST | `/api/admin/dynamic-qrs/{id}/renew` | admin | 续期，body `{months}`，默认 3；长期有效的码拒绝续期 |
 | POST | `/api/admin/dynamic-qrs/{id}/delete` | admin | 软删除进回收站（不删 scan_logs、不删物理文件） |
 | POST | `/api/admin/dynamic-qrs/{id}/restore` | admin | 从回收站恢复 |
-| POST | `/api/admin/dynamic-qrs/batch` | admin | 批量，body `{ids, action}`，action ∈ `show-brand`/`hide-brand`/`delete`/`restore` |
+| POST | `/api/admin/dynamic-qrs/{id}/purge` | admin | **彻底删除**（不可恢复）：删行 + 删该 `qr_id` 的 scan_logs + 删无人引用的本地文件。只接受回收站里的记录 |
+| POST | `/api/admin/dynamic-qrs/batch` | admin | 批量，body `{ids, action}`，action ∈ `show-brand`/`hide-brand`/`delete`/`restore`/`purge` |
 | GET | `/api/admin/orders` | admin | 订单流水 |
 | POST | `/api/admin/orders/{id}/approve` | admin | 确认到账 |
 | GET | `/api/system/network` | 公开 | 局域网 IP 探测（自定义域名提示用），**已过滤虚拟网卡**，见下 |
@@ -1191,8 +1217,8 @@ docker compose up -d --build
 | UI 交互自动化 | ❌ 未覆盖。付费弹窗、二维码渲染与导出、批量生成/解码、PDF Canvas、Admin 面板点击需人工验证 |
 | Docker 镜像构建 | ✅ 已纳入 CI，但默认不跑，需在 Actions 里手动触发 `workflow_dispatch` |
 | 登录爆破防护 | ⚠️ `/api/auth/login` 仍无限流（上传已加），建议复用 `TokenBucketRateLimiter` 按 IP 限速 |
-| 活码删除 | ✅ 已有软删除（回收站）。**没有硬删除接口** —— 且不要为了"清空回收站"去写脚本删 `scan_logs`：那是唯一的访问量数据。物理文件另需 GC，见 §5.3 品牌栏开关一节末尾 |
-| 回收站体积 | ⚠️ 回收站永不过期，长期会积累测试数据（每次跑 `e2e-admin` 留 1 条）。真要清理时按 `deleted_at < 90 天` 人工确认后物理删，**仍不需要动 `scan_logs`**（那会连带抹掉统计） |
+| 活码删除 | ✅ 两级：软删除（回收站，随时可恢复）+ 彻底删除（`QrPurgeService`，删行/删日志/删无人引用的文件，不可恢复）。彻底删除只接受回收站里的记录，在用的码服务端直接跳过 |
+| 回收站体积 | ✅ 不自动过期（只有 GIF 产物 7 天）。占空间时由管理员在回收站选中「彻底删除」，不用再写脚本；文件是否清理由引用检查决定 |
 | 上传文件生命周期 | ⚠️ 上传即落盘，但「上传了却没生成活码」的文件无人回收，长期只增不减。反过来，手动清理上传目录会让存量活码静默 404 —— 本轮删除遗留目录后 34 条活码一夜变白屏，就是没有引用计数的代价 |
 | e2e 脚本不回收自建数据 | ⚠️ 每次跑 `e2e-*.mjs` 都会在库里留下「E2E 联调活码 / 免费模式活码」。要么用独立测试库，要么脚本收尾时自删 |
 | 迁移前遗留数据 `frontend/data/` | **保留未删**（`db.json` + `sqlite.db`），未导入 MySQL。`uploads/` 子目录已于 2026-10-31 清理 |

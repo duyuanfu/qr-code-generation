@@ -38,6 +38,27 @@ import {
 type FilterKey = 'all' | 'todo' | 'expiring' | 'expired' | 'permanent' | 'deleted';
 type BatchAction = 'show-brand' | 'hide-brand' | 'delete' | 'restore';
 
+/** 彻底删除的返回体，字段与后端 `QrPurgeService.PurgeResult` 一致 */
+interface PurgeResult {
+  purged: number;
+  skipped: number;
+  filesDeleted: number;
+  freedBytes: number;
+}
+
+function purgeSummary(r?: PurgeResult | null): string {
+  if (!r) return '已彻底删除';
+  let s = `已彻底删除 ${r.purged ?? 0} 条活码`;
+  if (r.filesDeleted > 0) {
+    const mb = r.freedBytes > 0 ? `，释放 ${(r.freedBytes / 1024 / 1024).toFixed(1)} MB` : '';
+    s += `、${r.filesDeleted} 个本地文件${mb}`;
+  } else if (r.purged > 0) {
+    s += '（文件仍被其他活码引用，已保留）';
+  }
+  if (r.skipped > 0) s += `；${r.skipped} 条不在回收站，已跳过`;
+  return s;
+}
+
 const FILTERS: { value: FilterKey; label: string }[] = [
   { value: 'all', label: '全部' },
   { value: 'todo', label: '需跟进' },
@@ -93,6 +114,9 @@ export function QrManagePanel() {
   const [busy, setBusy] = useState<string | null>(null);
   /** 点开二维码的行：样式按需从后端取，列表接口不背这个大字段 */
   const [qrPreview, setQrPreview] = useState<QrPreviewTarget | null>(null);
+  /** 待确认的彻底删除；null = 不显示弹窗 */
+  const [confirmPurge, setConfirmPurge] = useState<{ ids: string[]; label: string } | null>(null);
+  const [purging, setPurging] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -253,6 +277,35 @@ export function QrManagePanel() {
     }
   };
 
+  /**
+   * 彻底删除：删数据库记录、扫码日志和不再被引用的本地文件，不可恢复。
+   *
+   * 单条走 `/purge` 语义更清楚，批量走 `batch` 的 purge 分支，
+   * 两条路径返回结构一致，提示文案统一由 purgeSummary 拼。
+   */
+  const doPurge = async () => {
+    if (!confirmPurge || confirmPurge.ids.length === 0) return;
+    setPurging(true);
+    setError(null);
+    try {
+      const result =
+        confirmPurge.ids.length === 1
+          ? await apiFetch<PurgeResult>(`/api/admin/dynamic-qrs/${confirmPurge.ids[0]}/purge`, { method: 'POST' })
+          : await apiFetch<PurgeResult>('/api/admin/dynamic-qrs/batch', {
+              method: 'POST',
+              body: JSON.stringify({ ids: confirmPurge.ids, action: 'purge' }),
+            });
+      flash(purgeSummary(result));
+      setSelected((prev) => prev.filter((id) => !confirmPurge.ids.includes(id)));
+      setConfirmPurge(null);
+      await load();
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : '彻底删除失败');
+    } finally {
+      setPurging(false);
+    }
+  };
+
   const copy = async (text: string, label: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -378,16 +431,28 @@ export function QrManagePanel() {
           <div className="flex flex-wrap items-center gap-2 border-b border-blue-100 bg-blue-50/60 px-4 py-2.5">
             <span className="text-xs font-medium text-blue-800">已选 {selected.length} 条</span>
             {inTrash ? (
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-8 gap-1.5"
-                disabled={busy === 'batch'}
-                onClick={() => batch('restore')}
-              >
-                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                恢复
-              </Button>
+              <>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-8 gap-1.5"
+                  disabled={busy === 'batch' || purging}
+                  onClick={() => batch('restore')}
+                >
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  恢复
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-8 gap-1.5 text-rose-600 hover:text-rose-700"
+                  disabled={busy === 'batch' || purging}
+                  onClick={() => setConfirmPurge({ ids: [...selected], label: `${selected.length} 条活码` })}
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  彻底删除
+                </Button>
+              </>
             ) : (
               <>
                 <Button
@@ -572,16 +637,33 @@ export function QrManagePanel() {
                       </a>
 
                       {qr.deleted ? (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="h-8 gap-1.5"
-                          disabled={rowBusy}
-                          onClick={() => restoreOne(qr)}
-                        >
-                          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                          恢复
-                        </Button>
+                        <>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-8 gap-1.5"
+                            disabled={rowBusy}
+                            onClick={() => restoreOne(qr)}
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                            恢复
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-8 gap-1.5 text-rose-600 hover:text-rose-700"
+                            disabled={rowBusy || purging}
+                            onClick={() =>
+                              setConfirmPurge({
+                                ids: [qr.id],
+                                label: qr.title || `/${qr.shortCode}`,
+                              })
+                            }
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            彻底删除
+                          </Button>
+                        </>
                       ) : (
                         <Button
                           variant="outline"
@@ -605,10 +687,62 @@ export function QrManagePanel() {
 
       <p className="text-[11px] leading-relaxed text-slate-400">
         说明：删除是「移入回收站」，扫码立即返回 404，但随时可以恢复。
-        回收站里的活码<b className="font-medium text-slate-500">不会被自动清理</b>，占用可忽略，需要时手动恢复或忽略即可。
-        上传的文件也不会被删除 —— 上传走内容哈希去重，同一个文件可能被多个活码共用，
-        因此只解除引用、不清理物理文件。
+        回收站里的活码<b className="font-medium text-slate-500">不会被自动清理</b>，需要腾空间时用「彻底删除」——
+        它会连数据库记录、扫码日志一起删掉，并清理<b className="font-medium text-slate-500">不再被其他活码引用</b>的本地文件
+        （上传走内容哈希去重，同一个文件可能被多个活码共用，还有人在用的会保留）。这一步不可恢复。
       </p>
+
+      {confirmPurge && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="确认彻底删除"
+          onClick={() => !purging && setConfirmPurge(null)}
+        >
+          <div
+            className="w-full max-w-sm overflow-hidden rounded-2xl bg-white shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3 px-5 pt-5">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-rose-50 text-rose-600">
+                <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+              </span>
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-slate-900">彻底删除后无法恢复</h3>
+                <p className="mt-1 break-words text-xs leading-relaxed text-slate-500">
+                  将永久删除「{confirmPurge.label}」的数据库记录、扫码日志，以及不再被其他活码引用的本地文件。
+                  已经印刷出去的二维码会立即失效，且不能再恢复。
+                </p>
+              </div>
+            </div>
+            <div className="mt-4 flex items-center justify-end gap-2 border-t border-slate-100 px-4 py-3">
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-9"
+                disabled={purging}
+                onClick={() => setConfirmPurge(null)}
+              >
+                取消
+              </Button>
+              <button
+                type="button"
+                onClick={doPurge}
+                disabled={purging}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 text-xs font-medium text-white transition-colors hover:bg-rose-700 disabled:opacity-60"
+              >
+                {purging ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                确认彻底删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <QrPreviewModal
         target={qrPreview}

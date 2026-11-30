@@ -99,6 +99,15 @@ public class ChunkedUploadService {
      */
     private final Map<String, Completed> completed = new ConcurrentHashMap<>();
 
+    /**
+     * complete 的串行化锁：uploadId → 锁对象。
+     *
+     * <p>合并成功会删分片，并发进来的第二个 complete 会读到「片没了」而报 500。
+     * 客户端恰恰是「超时后重试」进来的，等于把最贵的失败模式放大成必然失败。
+     * 生命周期跟 {@link #completed} 一致，由每日清理任务回收，不会无限增长。
+     */
+    private final Map<String, Object> completing = new ConcurrentHashMap<>();
+
     private static final long COMPLETED_TTL_MILLIS = 2 * 60 * 60 * 1000L;
 
     private record Completed(StoredFile file, long at) {
@@ -189,8 +198,22 @@ public class ChunkedUploadService {
      * 而不是抛一个「文件损坏」让用户重传整个 500MB。
      */
     public StoredFile complete(String uploadId) {
+        if (uploadId == null || !UPLOAD_ID.matcher(uploadId).matches()) {
+            throw ChunkUploadException.gone("上传会话无效，请重新选择文件");
+        }
+        // 同一个 uploadId 的 complete 必须串行：合并成功后分片目录会被删掉，
+        // 两个请求并发进来时，后一个会在「读第 N 片」时发现文件没了，
+        // 抛 500「文件合并失败」—— 而客户端恰好是「超时 → 重试」进来的（faststart 慢时常见），
+        // 于是三次重试全废，用户被迫重传几百 MB。加锁后第二个请求直接命中下面的缓存。
+        Object lock = completing.computeIfAbsent(uploadId, k -> new Object());
+        synchronized (lock) {
+            return completeLocked(uploadId);
+        }
+    }
+
+    private StoredFile completeLocked(String uploadId) {
         // 重试的 complete：成品已经在磁盘上了，直接回上次的结果
-        Completed cached = uploadId == null ? null : completed.get(uploadId);
+        Completed cached = completed.get(uploadId);
         if (cached != null && System.currentTimeMillis() - cached.at() < COMPLETED_TTL_MILLIS) {
             return cached.file();
         }
@@ -357,6 +380,8 @@ public class ChunkedUploadService {
         sessions.entrySet().removeIf(e -> !Files.isDirectory(sessionDir(e.getKey())));
         long now = System.currentTimeMillis();
         completed.entrySet().removeIf(e -> now - e.getValue().at() > COMPLETED_TTL_MILLIS);
+        // 锁对象与成品缓存同生命周期：缓存没了就没人会再拿这个 id 来 complete
+        completing.keySet().removeIf(id -> !completed.containsKey(id));
         if (removed > 0) {
             log.info("清理未完成的分片上传 {} 个", removed);
         }

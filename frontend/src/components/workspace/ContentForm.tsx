@@ -149,9 +149,9 @@ export const ContentForm: React.FC<ContentFormProps> = ({
     setUploadingName(selected.length > 1 ? `${selected.length} 个文件` : selected[0].name);
 
     try {
-      // 大文件会自动切成 8MB 分片（见 lib/api-client uploadFile）：
+      // 大文件会自动切成 4MB 分片（见 lib/api-client uploadInChunks）：
       // 本站后端允许 500MB，但 Cloudflare 会把大于 100MB 的请求体在边缘挡掉，
-      // 切片后每片 8MB，任何一层代理都不会再返回 413。
+      // 切片后每片 4MB，任何一层代理都不会再返回 413。
       const uploaded = await uploadFiles(selected, {
         onProgress: (ratio) => setUploadProgress(Math.max(1, Math.round(ratio * 100))),
       });

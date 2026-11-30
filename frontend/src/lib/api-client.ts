@@ -5,9 +5,9 @@
  * 这里只负责统一挂上 Authorization 头并拆解后端的 Result 结构：
  *   { success, code, message, data }
  *
- * 大文件上传走分片（见文件末尾 uploadLargeFile）：本站后端允许 500MB，
+ * 大文件上传走分片（见 `uploadInChunks`）：本站后端允许 500MB，
  * 但请求要先过 Cloudflare，而 CF 按套餐把单请求体卡在 100MB / 200MB，
- * 超了就在边缘返回 413、请求根本到不了后端。切片之后每片只有 8MB，
+ * 超了就在边缘返回 413、请求根本到不了后端。切片之后每片只有 4MB，
  * 整条链路上就不再有「文件太大」这回事。
  */
 
@@ -225,13 +225,25 @@ async function putChunkWithRetry(
   throw lastError;
 }
 
-/** 固定并发数的任务池；失败即整体中断（分片本身还有内层重试） */
+/**
+ * 固定并发数的任务池；任一分片彻底失败就整体中断。
+ *
+ * <p>中断是「真的停」：`failed` 立起来后其它 worker 不再取新片。
+ * 只用 Promise.all 的 reject 是不够的 —— 它只会让调用方先拿到错误，
+ * 剩下的 worker 照样把整个文件传完，用户的流量白烧。
+ */
 async function runPool(total: number, limit: number, task: (index: number) => Promise<void>): Promise<void> {
   let cursor = 0;
+  let failed: unknown = null;
   const workers = Array.from({ length: Math.min(limit, total) }, async () => {
-    while (cursor < total) {
+    while (cursor < total && failed === null) {
       const index = cursor++;
-      await task(index);
+      try {
+        await task(index);
+      } catch (err) {
+        failed = err;
+        throw err;
+      }
     }
   });
   await Promise.all(workers);
@@ -323,7 +335,7 @@ async function uploadInChunks(file: File, opts: UploadOptions): Promise<Uploaded
 }
 
 /**
- * 上传单个文件，自动选择路径：≤ 8MB 一次性传，更大的切 8MB 分片。
+ * 上传单个文件，自动选择路径：≤ 4MB 一次性传，更大的切 4MB 分片。
  * 分片路径让请求体永远远低于 Cloudflare / Nginx 的上限，500MB 也能传完。
  */
 export async function uploadFile(file: File, opts: UploadOptions = {}): Promise<UploadedFile> {

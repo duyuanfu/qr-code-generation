@@ -64,6 +64,21 @@ public class VideoCompat {
      */
     private static final long TRANSCODE_TIMEOUT_SECONDS = 40 * 60;
 
+    /**
+     * 输出分辨率上限：长边 1920，短边按比例，小视频不放大的。
+     *
+     * <p><b>为什么必须限：</b>iPhone 现在默认就能录 4K，而下面的 {@code -level 4.1} 是写死的 ——
+     * 1440p / 4K 的帧尺寸已经超出 level 4.1 的上限。实测 ffmpeg <b>不会报错</b>，
+     * 照样把输出标成 {@code level=41}，于是得到一个「自称 1080p 的 4K 流」。
+     * 这种不合规的流，部分安卓硬解器会直接拒绝或花屏，等于把「播不了」换了个原因。
+     *
+     * <p>限到 1080p 后 level 4.1 恰好合规（1080p30 只需 4.0），顺带把 200MB+ 的
+     * 手机素材压到几十 MB —— 扫码场景本来也不需要 4K。
+     * 横屏取宽 1920、竖屏取高 1920；{@code min()} 保证比 1080p 还小的视频不会被放大。
+     */
+    private static final String SCALE_FILTER =
+            "scale='if(gt(iw,ih),min(1920,iw),-2)':'if(gt(iw,ih),-2,min(1920,ih))'";
+
     @Value("${app.gif.ffmpeg:ffmpeg}")
     private String ffmpegPath = "ffmpeg";
 
@@ -129,6 +144,9 @@ public class VideoCompat {
         }
 
         String name = file.getName();
+        // 先计数再提交：单线程池空闲时任务可能瞬间跑完并减过一次，
+        // 若反过来（先 execute 后 increment）会先读到一个负数，日志就成了「前方还有 -1 个」
+        int pending = queued.incrementAndGet();
         try {
             executor.execute(() -> {
                 try {
@@ -137,11 +155,11 @@ public class VideoCompat {
                     queued.decrementAndGet();
                 }
             });
-            int pending = queued.incrementAndGet();
             if (pending > 1) {
                 log.info("H.265 兼容转码已排队：{}（前方还有 {} 个）", name, pending - 1);
             }
         } catch (RejectedExecutionException e) {
+            queued.decrementAndGet();
             log.warn("H.265 兼容转码队列已满，跳过 {}（不影响上传，可稍后手动处理）", name);
         }
     }
@@ -178,10 +196,11 @@ public class VideoCompat {
             }
 
             File dir = new File(uploadDirPath);
+            sweepOrphans(dir);
             File[] files = dir.listFiles((d, n) -> {
                 String lower = n.toLowerCase(Locale.ROOT);
-                // 排除转码中的中间产物（xxx.mp4.h264.mp4），否则会把正在写的文件再处理一遍
-                if (lower.contains(".h264.")) {
+                // 排除中间产物（xxx.mp4.h264.mp4 / xxx.mp4.fast.mp4），否则会把正在写的文件再处理一遍
+                if (lower.contains(".h264.") || lower.contains(".fast.")) {
                     return false;
                 }
                 return CONTAINERS.stream().anyMatch(lower::endsWith);
@@ -228,8 +247,38 @@ public class VideoCompat {
 
     // ---------------------------------------------------------------- 内部实现
 
+    /**
+     * 清掉崩溃 / 强杀留下的中间产物。
+     *
+     * <p>{@code xxx.mp4.h264.mp4}（转码中）、{@code xxx.mp4.fast.mp4}（faststart 中）
+     * 这两类文件既没人引用，扫描又刻意跳过，只能靠这里兜底 —— 一个 200MB 的残留
+     * 就顶得上好几个正常视频。只清 1 小时前的，避免误删正在处理的那一个。
+     */
+    private void sweepOrphans(File dir) {
+        File[] orphans = dir.listFiles((d, n) -> {
+            String lower = n.toLowerCase(Locale.ROOT);
+            return lower.contains(".h264.") || lower.contains(".fast.");
+        });
+        if (orphans == null || orphans.length == 0) {
+            return;
+        }
+        long threshold = System.currentTimeMillis() - TimeUnit.HOURS.toMillis(1);
+        for (File f : orphans) {
+            if (f.lastModified() >= threshold) {
+                continue;
+            }
+            long size = f.length();
+            deleteQuietly(f);
+            log.info("清理转码残留：{}（{} MB）", f.getName(), size / 1024 / 1024);
+        }
+    }
+
     /** @return true 表示真的做了 H.265 → H.264 转码并替换了原文件 */
     private boolean process(File file, String ext, String name) {
+        // 中间产物必须提前声明：下面的 IOException 分支（Windows 上目标文件被占用、
+        // 磁盘写满、move 失败）同样要能删掉它。否则会留下一个几百 MB 的
+        // xxx.mp4.h264.mp4 —— 而存量扫描又刻意跳过 .h264. 中间产物，等于永不回收。
+        File out = new File(file.getParentFile(), file.getName() + ".h264" + ext);
         try {
             String codec = probeVideoCodec(file);
             if (codec == null || codec.isBlank()) {
@@ -250,7 +299,6 @@ public class VideoCompat {
             }
 
             log.info("检测到 H.265，开始转码 H.264：{}（{} MB）", name, file.length() / 1024 / 1024);
-            File out = new File(file.getParentFile(), file.getName() + ".h264" + ext);
             long started = System.currentTimeMillis();
 
             if (!runFfmpeg(file, out)) {
@@ -270,10 +318,12 @@ public class VideoCompat {
             return true;
         } catch (IOException e) {
             log.warn("H.265 兼容转码异常，保留原文件 {}: {}", name, e.getMessage());
+            deleteQuietly(out);
             touch(marker(file, MARKER_FAILED));
             return false;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            deleteQuietly(out);
             return false;
         }
     }
@@ -321,6 +371,8 @@ public class VideoCompat {
                 "-i", in.getAbsolutePath(),
                 "-map", "0:v:0",
                 "-map", "0:a:0?",
+                // 先缩到 1080p 再编码：4K 源如果原样输出，会被下面的 -level 4.1 标成不合规的流
+                "-vf", SCALE_FILTER,
                 "-c:v", "libx264",
                 "-preset", preset,
                 "-crf", crf,

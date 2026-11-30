@@ -39,6 +39,8 @@ public class DynamicQrController {
     private final MediaSizeResolver mediaSizeResolver;
     private final FileValidator fileValidator;
     private final ObjectMapper objectMapper;
+    /** 落地页要知道「这份 PDF 该指向哪个地址」：开了盖章就得走 /doc.pdf?v=xxx */
+    private final com.qrstudio.pdf.PdfStampService pdfStampService;
 
     /** 把请求里的 mediaUrls（可能是字符串或对象数组）解析成媒体引用列表；解析失败返回空列表 */
     private List<MediaRef> parseMedia(Object mediaUrls) {
@@ -327,6 +329,11 @@ public class DynamicQrController {
         } catch (Exception ignored) {
         }
 
-        return Result.ok(qr);
+        // 盖章版地址由服务端算：它要同时带上原文件、版式和 shortCode 三者算出的版本号，
+        // 前端自己拼会和后端算出两份不同的 URL。没开盖章时返回 null，前端回退到原文件。
+        Map<String, Object> data = objectMapper.convertValue(qr, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {
+        });
+        data.put("pdfStampUrl", pdfStampService.urlFor(qr));
+        return Result.ok(data);
     }
 }

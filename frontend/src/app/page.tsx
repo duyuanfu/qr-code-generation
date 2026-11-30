@@ -6,6 +6,7 @@ import { Header } from '@/components/workspace/Header';
 import { ContentTypeSelector } from '@/components/workspace/ContentTypeSelector';
 import { ContentForm } from '@/components/workspace/ContentForm';
 import { StyleConfigPanel } from '@/components/workspace/StyleConfigPanel';
+import { PdfStampPanel } from '@/components/workspace/PdfStampPanel';
 import { DualPreview } from '@/components/workspace/DualPreview';
 import { QRContentType, VCardData, MediaItem, QRCodeStyleConfig } from '@/types/qr';
 import { DEFAULT_STYLE_CONFIG } from '@/lib/qr-templates';
@@ -379,6 +380,14 @@ export default function Home() {
                 isSavingDynamic={isSavingDynamic}
                 dynamicShortCode={dynamicShortCode}
               />
+
+              {/* PDF 专属：把「扫码查看」的码盖进文档（默认关） */}
+              {contentType === 'pdf' && (
+                <PdfStampPanel
+                  value={styleConfig.pdfStamp}
+                  onChange={(pdfStamp) => setStyleConfig((prev) => ({ ...prev, pdfStamp }))}
+                />
+              )}
 
               {/* Notice & Setting for Mobile Scanning of Dynamic QRs */}
               {['image', 'video', 'pdf', 'file'].includes(contentType) && (

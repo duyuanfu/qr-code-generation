@@ -77,3 +77,11 @@ app:
     rate-limit:
       user-per-minute: ${UPLOAD_RATE_USER_PER_MIN:30}
       ip-per-minute: ${UPLOAD_RATE_IP_PER_MIN:60}
+  pdf-stamp:
+    # 盖章产物是纯缓存（删了能重建），所以和 uploads 分开放：
+    # uploads 是原件仓库，QrPurgeService 按引用计数决定能不能删，
+    # 派生文件混进去会让删除判断失去意义。
+    dir: ${PDF_STAMP_DIR:data/pdf-stamp}
+    # 印在纸上的二维码必须是绝对地址。**不能从请求头推导**：
+    # 浏览器请求先到 Next，rewrite 反代会改写 Host，算出来的码会指向后端内网地址。
+    public-base-url: ${PUBLIC_BASE_URL:https://qr.trythis.pw}

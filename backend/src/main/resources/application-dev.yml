@@ -27,3 +27,6 @@ app:
   paywall:
     # 本地没有真实支付通道，开启模拟支付才能走通下单
     mock-pay-enabled: true
+  pdf-stamp:
+    # 本地盖出来的码要指向本地落地页（3001），否则手机扫出来会跳到线上
+    public-base-url: http://localhost:3001

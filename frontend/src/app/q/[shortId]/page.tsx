@@ -143,7 +143,12 @@ export default async function MobileLandingPage({ params }: Props) {
       <main className="min-h-screen w-full overflow-x-hidden bg-white m-0 p-0">
         {showBrand && <LandingHeader />}
         <div className={contentPad}>
-          <MobilePdfCanvasViewer pdfUrl={pdfItem.url} />
+          {/*
+            * 开了「文档内嵌二维码」就走盖章版：预览与下载/打印必须是同一份字节，
+            * 否则用户屏幕上看到没码、打出来有码（或反过来），等着被问「我的码呢」。
+            * 后端没开盖章时 pdfStampUrl 为 null，退回原始文件。
+            */}
+          <MobilePdfCanvasViewer pdfUrl={qr.pdfStampUrl || pdfItem.url} />
         </div>
         {expiryPill}
       </main>

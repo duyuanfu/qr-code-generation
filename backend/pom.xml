@@ -84,6 +84,16 @@
             <version>3.5.3</version>
         </dependency>
 
+        <!-- PDF 盖章（PDF + 二维码）：把「扫码查看」的码画进 PDF 页面右上角。
+             选 PDFBox 而不是 iText：Apache 2.0，商用无授权问题；iText 7 是 AGPL，
+             要么开源整个后端、要么买商业授权，两条都不合适。
+             pom 里只引 pdfbox（fontbox 会传递进来），约 4MB，无 native 依赖。 -->
+        <dependency>
+            <groupId>org.apache.pdfbox</groupId>
+            <artifactId>pdfbox</artifactId>
+            <version>3.0.3</version>
+        </dependency>
+
         <!-- Commons Codec for SHA-256 / Hex -->
         <dependency>
             <groupId>commons-codec</groupId>

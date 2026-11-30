@@ -819,6 +819,55 @@ brief 的 0.42 / 0.30 是浅底素材上的结论。换到「白底 + 深色主�
 
 ---
 
+## 5.7 PDF 内嵌二维码（`/api/qr/{shortCode}/doc.pdf`）
+
+需求：给 PDF 印一枚「扫码在手机上看这份文档」的码。默认关，用户勾了才盖；位置 8 个预设 + 自定义 mm；
+可只盖首页或每页；**不单独收费**（属于 PDF 类型的既有权益）。
+
+**为什么只能「取文件时现盖」**：盖什么码取决于 `short_code`，而它在 `dynamic_qrs` 落库时才生成；
+上传发生在更早一步。所以盖章必须延后到有人来取这份 PDF 的那一刻。
+
+**为什么预览与下载是同一个端点（B2）**：如果预览走原件、下载走盖章版，就会出现「屏幕上没码、打出来有码」。
+`app/q/[shortId]/page.tsx` 直接用后端返回的 `pdfStampUrl`（`null` 时回退 `mediaUrls` 里的原件），
+pdf.js 与「直接全屏打开」都是这条路径。
+
+**产物放 `data/pdf-stamp/`，不要放 `data/uploads/`**：uploads 是原件仓库，文件名 = 内容 SHA-256，
+`QrPurgeService` 按 `media_urls` 引用计数决定能不能删。派生文件混进去会让删除判断失去意义。
+pdf-stamp 是纯缓存，删了能重建，`PdfStampCleanupTask` 每天 04:40 清 30 天没被访问的。
+
+**几何两件事，错一个就盖歪**：
+
+| 坑 | 处理 |
+|---|---|
+| CropBox ≠ MediaBox | 按 `CropBox`（可视区）算边距，坐标再加 `CropBox` 左下偏移。印刷件 MediaBox 常带出血 |
+| `/Rotate 90/270` | 视觉宽高互换，并用变换矩阵把「码的局部坐标」映射到页面用户空间（`a,b,c,d,e,f` 四组常量）。只按页面宽高算会得到一张侧躺的码 |
+
+验证方式：把盖章后的页面用 PDFBox 渲染成 300dpi 位图，再用 ZXing 解码，并检查 `ResultPoint` 的
+质心落在预期角落。本项目实测 0°/90°/180°/270° 与 CropBox 偏移页全部通过 —— 注意 ZXing 解整页大图
+必须开 `TRY_HARDER`，否则默认扫描步长会跳过角落里的小码（这是测试坑，不是产品坑）。
+
+**边界**（全部「降级不报错」）：
+
+- 源文件 > **100MB** 不盖，直接发原件 —— PDFBox 改写要整份读入，把容器 OOM 掉是整站故障；
+- 加密 PDF（`doc.isEncrypted()`）不盖；生成异常一律 catch 后发原件，日志里有 `PDF 盖章失败`；
+- 码宽夹在 **18–80mm**：37 模块的码在 18mm 下每模块 0.49mm，已贴着印刷可扫下限；
+- `style_config` 脏 JSON、`media_urls` 缺 PDF、文件名带 `../` 一律当作「不盖章」，绝不影响扫码打开。
+
+**缓存与版本**：`v = sha256(公网域名 | 版式 | shortCode | 原文件名)[:12]`，落盘名
+`{shortCode}-{v}.pdf`。改一次位置就换一个 URL，所以盖章版可以 `immutable` 长缓存（1 天 + CF 边缘），
+而原件仍是 5 分钟（它会被 `VideoCompat` 之类的原地操作改）。排查线上到底走没走盖章：
+
+```bash
+curl -sI "https://qr.trythis.pw/api/qr/<shortCode>/doc.pdf" | grep -i x-pdf-stamp   # on / off
+curl -s -D - -o /dev/null -r 0-1023 "…/doc.pdf" | grep -i content-range            # 期望 206
+```
+
+**配置**：`PUBLIC_BASE_URL`（默认 `https://qr.trythis.pw`）。码里必须是绝对地址，且**不能从请求头推导** ——
+浏览器先到 Next，rewrite 反代会改写 Host，算出来会指到后端内网地址。本地 dev profile 覆盖成
+`http://localhost:3001`。
+
+---
+
 ## 6. API 一览
 
 所有响应统一为 `{ success: boolean, code: number, message: string, data: T }`（上传接口例外，见 §7）。
@@ -830,7 +879,8 @@ brief 的 0.42 / 0.30 是浅底素材上的结论。换到「白底 + 深色主�
 | GET | `/api/auth/me` | 可选 | 未登录时 `data` 为 `null`（不报错） |
 | POST | `/api/auth/logout` | 匿名 | 清 Cookie |
 | POST | `/api/qr/dynamic` | 可能需付费 | 创建活码，返回 `{id, shortCode}` |
-| GET | `/api/qr/dynamic/{shortCode}` | 公开 | 落地页取数，**副作用：写一条 scan_log** |
+| GET | `/api/qr/dynamic/{shortCode}` | 公开 | 落地页取数，**副作用：写一条 scan_log**；返回 `pdfStampUrl`（null = 不盖章） |
+| GET | `/api/qr/{shortCode}/doc.pdf?v=` | 公开 | PDF 盖章版（见 §5.7）。支持 `Range`/`ETag`，`X-Pdf-Stamp: on\|off`，关掉盖章时直接发原件 |
 | POST | `/api/upload` | 公开 | 多文件上传（≤ 4MB 走这条），见 §8 |
 | POST | `/api/upload/chunk/init` | 登录 | 分片上传开会话：`{fileName, fileSize, contentType}` → `{uploadId, chunkSize, totalChunks}` |
 | PUT | `/api/upload/chunk` | 登录 | 传一片：query `uploadId` + `index`，body 是裸字节（`application/octet-stream`） |

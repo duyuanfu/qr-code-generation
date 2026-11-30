@@ -30,6 +30,11 @@ export interface DynamicQrRecord {
   /** 服务到期时间（下单时的定价项 validMonths 决定），null 表示长期有效 */
   expiresAt?: string | null;
   /**
+   * 开了「文档内嵌二维码」时后端给盖章版地址（同源相对路径，带 ?v= 版本号）。
+   * null / 缺省表示不盖章，落地页应回退到 mediaUrls 里的原始文件。
+   */
+  pdfStampUrl?: string | null;
+  /**
    * 落地页顶部品牌栏是否展示：1 展示（默认），0 隐藏。
    * 后端补列前的存量数据可能返回 null，前端一律按「展示」处理。
    */

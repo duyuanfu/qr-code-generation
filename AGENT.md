@@ -1063,6 +1063,40 @@ ffprobe -v error -select_streams v:0 -show_entries stream=codec_name \
 安卓系统播放器会认不出这个类型。现在改成 `force-request: true` + `force-response: false`：
 请求侧仍然强制 UTF-8，响应侧的 charset 交给 Jackson 自己写。
 
+**原地覆盖必须配短缓存头，否则「转码完了还是黑屏」。** 上传文件名是内容哈希，本可以放心长缓存；
+但 `VideoCompat` 是**原地改写同名文件**（URL 被写进数据库和已印刷的二维码，改不了），
+缓存里还留着旧 HEVC 字节时，手机端看到的就是「明明转好了，扫进去还是黑屏」。
+之前 `/uploads/**` 不设 `Cache-Control`，Cloudflare 按默认给了 **4 小时**浏览器缓存，正好踩中。
+现在 `WebConfig.addResourceHandlers` 显式给：
+
+```
+Cache-Control: max-age=300, public, stale-while-revalidate=600
+```
+
+代价是 CDN 边缘 5 分钟就回源一次；对这个体量可以接受，换来的是任何原地修复 5 分钟内自动生效，
+部署后不用再手动 purge。**如果哪天改成「转码产出新文件名并更新 `media_urls`」，应该立刻把 TTL 调回一年。**
+
+#### 播放页的看门狗：只在「点过播放」之后计时，seek 期间不计
+
+`MobileVideoPlayer` 里那个 8 秒超时提示（「可能是 H.265，微信/安卓不支持」）最初是从组件挂载
+就开始无脑计时的，条件写的是 `readyState < 2 && paused`。这在 `preload="metadata"` 下必错：
+元数据一到 `readyState` 就是 1，而用户还没点播放，`paused` 也是 true —— **页面开着不动 8 秒就弹「加载不出来」**。
+拖动进度条同理：seek 期间 `readyState` 会掉回 1，在那一刻命中判断也会误报。
+
+现在的规则：
+
+| 事件 | 动作 |
+|---|---|
+| `loadedmetadata` | 元数据到了就 `disarm()`（容器/索引没问题），只有正在播才继续盯 |
+| `play` | 才 `arm()` —— 有播放意图才值得判断「能不能播」 |
+| `playing` / `timeupdate`（currentTime > 0.05） | 记 `healthy`，之后永不再弹提示 |
+| `seeking` | `disarm()`，`seeked` 后若仍未过关才重新给一个完整窗口 |
+| `waiting` | 只有在还没过关时才 arm（已出过画面就是网速抖，交给原生转圈） |
+| `onError` | 直接进「无法播放」分支 |
+
+判别依据也从 `paused` 换成 `readyState >= 2`（HAVE_CURRENT_DATA = 真的拿到当前帧数据），
+`paused` 与「能不能解码」没有因果关系。
+
 #### 大文件上传的两个必踩坑
 
 **坑 1：超限时浏览器拿不到 413，只看到 "Failed to fetch"。**

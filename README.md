@@ -267,6 +267,11 @@ Nginx 的 `client_max_body_size` 同样不再是瓶颈（它只需大于 4MB，�
 > ffprobe -v error -select_streams v:0 -show_entries stream=codec_name \
 >   -of default=noprint_wrappers=1:nokey=1 /tmp/h.mp4     # hevc = 播不了
 > ```
+>
+> 转码是**原地覆盖同一个文件名**（URL 写进了二维码，改不了），所以 `/uploads/**`
+> 现在带 `Cache-Control: max-age=300`，让手机和 CDN 在 5 分钟内自动取到新文件 ——
+> 否则会出现「服务端已经转成 H.264，扫码进去还是黑屏」。部署后若某个文件刚转过，
+> 手机上仍建议先清一次该站点缓存或换个浏览器验证。
 
 如果将来要把片调大、或换成别的代理，还有三种备用手段（成本从低到高）：
 

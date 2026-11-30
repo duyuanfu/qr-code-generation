@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
-import { Download } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Download, X } from 'lucide-react';
 
 interface MediaItem {
   id?: string;
@@ -22,8 +22,14 @@ interface MobileVideoPlayerProps {
  * <p>安卓 / 微信 X5 遇到不支持的编码（典型是 iPhone 录的 H.265）时，
  * 多数情况表现<b>不是</b>触发 onerror，而是「黑屏一直转圈」——
  * 播放器既不报错也永远出不来第一帧。纯靠 onError 会给用户一个
- * 看起来已经卡死的页面。所以这里加一个超时：超过这个时间还没拿到
- * 元数据，就认定「这条大概率播不了」，把提示和下载入口顶上来。
+ * 看起来已经卡死的页面。所以这里加一个超时：点了播放之后超过这个
+ * 时间还没拿到任何画面数据，就认定「这条大概率播不了」，把提示和
+ * 下载入口顶上来。
+ *
+ * <p><b>前提是「用户点过播放」</b>。早期实现是从挂载开始无脑计时 8 秒，
+ * 于是 `preload="metadata"` 下页面上停着一个 readyState=1 且 paused 的
+ * 播放器，8 秒必被判成「加载不出来」——用户只是看了一眼还没点播放，
+ * 或者拖了下进度条（seek 期间 readyState 也会掉回 1），就弹出提示。
  */
 const PLAYBACK_WATCHDOG_MS = 8000;
 
@@ -39,24 +45,49 @@ const VideoTile: React.FC<{ item: MediaItem; idx: number; title?: string }> = ({
   /** 超时仍没出画面 —— 大概率是编码不兼容，但保留播放器让用户自己再试 */
   const [stalled, setStalled] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const timerRef = useRef<number | null>(null);
+  /** 已经确认能出画面（有过播放进度或 readyState≥2），之后不再打扰用户 */
+  const healthyRef = useRef(false);
+  /** 正在拖进度条：seek 期间 readyState 会掉回 1，不能当成故障 */
+  const seekingRef = useRef(false);
+
+  const disarm = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const arm = useCallback(() => {
+    disarm();
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      const v = videoRef.current;
+      if (!v || healthyRef.current || seekingRef.current) return;
+      // readyState ≥ 2 (HAVE_CURRENT_DATA) 表示已经拿到当前帧数据，解码链路是通的
+      if (v.readyState >= 2) {
+        healthyRef.current = true;
+        return;
+      }
+      setStalled(true);
+    }, PLAYBACK_WATCHDOG_MS);
+  }, [disarm]);
+
+  const markHealthy = useCallback(() => {
+    healthyRef.current = true;
+    disarm();
+    setStalled(false);
+  }, [disarm]);
+
+  // 卸载时必须清掉计时器，否则组件没了还会 setState
+  useEffect(() => disarm, [disarm]);
 
   const fileName = item.name || `video-${idx + 1}.mp4`;
-
-  useEffect(() => {
-    if (failed) return;
-    const timer = window.setTimeout(() => {
-      const v = videoRef.current;
-      // HAVE_CURRENT_DATA(2) 之前都还没有可显示的画面
-      if (v && v.readyState < 2 && v.paused) {
-        setStalled(true);
-      }
-    }, PLAYBACK_WATCHDOG_MS);
-    return () => window.clearTimeout(timer);
-  }, [failed]);
 
   /** 用户点「重新加载」：清掉提示并让浏览器从头再拉一次 */
   const retry = () => {
     setStalled(false);
+    healthyRef.current = false;
     const v = videoRef.current;
     if (v) {
       v.load();
@@ -105,13 +136,53 @@ const VideoTile: React.FC<{ item: MediaItem; idx: number; title?: string }> = ({
         className="block max-h-app w-full bg-black object-contain"
         aria-label={item.name || title || `视频 ${idx + 1}`}
         onError={() => setFailed(true)}
-        onLoadedData={() => setStalled(false)}
-        onCanPlay={() => setStalled(false)}
+        onLoadedMetadata={(e) => {
+          // 元数据到了 = 容器、moov 索引都正常。此时还没点播放就别计时，
+          // 只有加载完就已经在播（自动播放 / 续播）才继续盯着
+          if (e.currentTarget.paused) {
+            disarm();
+          } else {
+            arm();
+          }
+        }}
+        onPlay={() => {
+          // 有明确的播放意图才值得判断「能不能播」
+          setStalled(false);
+          arm();
+        }}
+        onPlaying={markHealthy}
+        onTimeUpdate={(e) => {
+          if (e.currentTarget.currentTime > 0.05) markHealthy();
+        }}
+        onSeeking={() => {
+          seekingRef.current = true;
+          disarm();
+        }}
+        onSeeked={() => {
+          seekingRef.current = false;
+          const v = videoRef.current;
+          // 拖完进度条还在播且之前没过关，重新给一个完整的宽限窗口
+          if (v && !v.paused && !healthyRef.current) arm();
+        }}
+        onWaiting={() => {
+          // 已经出过画面，这次只是网速抖，交给原生控件转圈，别误报编码问题
+          const v = videoRef.current;
+          if (v && !v.paused && !healthyRef.current) arm();
+        }}
+        onEnded={disarm}
       />
 
       {/* 加载超时提示：不盖死播放器，用户仍可点原生控件自己重试 */}
       {stalled && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/80 px-6 text-center">
+          <button
+            type="button"
+            onClick={() => setStalled(false)}
+            aria-label="关闭提示"
+            className="absolute right-1 top-1 inline-flex h-11 w-11 items-center justify-center text-white/60 active:text-white"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
           <span className="text-xs font-medium text-white/90">视频加载不出来？</span>
           <span className="max-w-[18rem] text-[11px] leading-relaxed text-neutral-400">
             可能是 H.265 编码，微信 / 部分安卓浏览器不支持。可以点下面重新加载，或直接下载后用系统播放器打开。

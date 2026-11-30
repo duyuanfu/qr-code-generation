@@ -4,6 +4,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.CacheControl;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.web.servlet.config.annotation.CorsRegistry;
@@ -12,6 +13,7 @@ import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 import java.io.File;
+import java.time.Duration;
 
 @Configuration
 @RequiredArgsConstructor
@@ -62,7 +64,15 @@ public class WebConfig implements WebMvcConfigurer {
             absolutePath += "/";
         }
 
+        // 上传目录的文件名就是内容哈希（SHA-256），本来可以放心长缓存。
+        // 唯一的例外是 VideoCompat：HEVC→H.264 转码是**原地覆盖同一个文件名**
+        // （URL 被写进数据库和已印刷的二维码里，改不了），所以缓存必须能在几分钟内
+        // 自然过期，否则手机 / Cloudflare 会继续拿旧的 HEVC 字节，表现为「转码完了还是黑屏」。
+        // 之前这里不设头，Cloudflare 按默认给 max-age=14400（4 小时），正是踩了这个坑。
         registry.addResourceHandler("/uploads/**")
-                .addResourceLocations("file:" + absolutePath);
+                .addResourceLocations("file:" + absolutePath)
+                .setCacheControl(CacheControl.maxAge(Duration.ofMinutes(5))
+                        .cachePublic()
+                        .staleWhileRevalidate(Duration.ofMinutes(10)));
     }
 }

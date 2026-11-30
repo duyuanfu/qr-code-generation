@@ -389,6 +389,33 @@ public class AdminController {
     // ================= 7. 活码写操作（编辑 / 续期 / 回收站 / 批量） =================
 
     /**
+     * 取一条活码的二维码渲染参数：短码 + 当时生成时保存的样式。
+     *
+     * <p>为什么单独开一个端点，而不是塞进列表接口：{@code style_config} 是 LONGTEXT，
+     * 列表一次要返回上百条，为了「可能有人点开二维码」把每条几 KB 的样式全传下来
+     * 属于典型的用带宽换懒加载。这里按需取单条，列表保持轻量。
+     *
+     * <p>返回的是「当时的样式」而不是重新生成一份：客户已经印在物料上的码，
+     * 后台看到的必须和当初发给他的一模一样，否则对不上账。
+     */
+    @GetMapping("/dynamic-qrs/{id}/qrcode")
+    public Result<?> dynamicQrQrcode(@PathVariable("id") String id) {
+        DynamicQr qr = liteQr(id, DynamicQr::getId, DynamicQr::getShortCode,
+                DynamicQr::getTitle, DynamicQr::getStyleConfig, DynamicQr::getDeletedAt);
+        if (qr == null) {
+            return Result.error(404, "活码不存在");
+        }
+        Map<String, Object> data = new HashMap<>();
+        data.put("id", qr.getId());
+        data.put("shortCode", qr.getShortCode());
+        data.put("title", qr.getTitle());
+        // 原样返回 JSON 字符串，由前端 parse；老数据可能为空，前端会退回默认样式
+        data.put("styleConfig", qr.getStyleConfig());
+        data.put("deleted", qr.getDeletedAt() != null);
+        return Result.ok(data);
+    }
+
+    /**
      * 按 id 取活码，但只取调用方需要的列。
      *
      * <p>不用 {@code selectById}：它会把 media_urls / style_config 两个 LONGTEXT 一起读出来，

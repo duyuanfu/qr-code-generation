@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
+import { QrPreviewModal, type QrPreviewTarget } from '@/components/admin/QrPreviewModal';
 import { apiFetch, ApiError } from '@/lib/api-client';
 import {
   CONTENT_TYPE_LABEL,
@@ -90,6 +91,8 @@ export function QrManagePanel() {
   const [selected, setSelected] = useState<string[]>([]);
   /** 正在请求中的行 id（或 'batch'），用来置灰单个按钮而不是整页转圈 */
   const [busy, setBusy] = useState<string | null>(null);
+  /** 点开二维码的行：样式按需从后端取，列表接口不背这个大字段 */
+  const [qrPreview, setQrPreview] = useState<QrPreviewTarget | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -292,7 +295,7 @@ export function QrManagePanel() {
           tone="slate"
           label="回收站"
           value={stats?.deleted ?? 0}
-          hint="可随时恢复"
+          hint="不自动清理，可随时恢复"
         />
       </div>
 
@@ -542,6 +545,16 @@ export function QrManagePanel() {
                         variant="outline"
                         size="sm"
                         className="h-8 gap-1.5"
+                        onClick={() => setQrPreview({ id: qr.id, shortCode: qr.shortCode, title: qr.title })}
+                      >
+                        <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
+                        二维码
+                      </Button>
+
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-8 gap-1.5"
                         onClick={() => copy(remindText(qr), '提醒文案')}
                       >
                         <Copy className="h-3.5 w-3.5" aria-hidden="true" />
@@ -592,9 +605,17 @@ export function QrManagePanel() {
 
       <p className="text-[11px] leading-relaxed text-slate-400">
         说明：删除是「移入回收站」，扫码立即返回 404，但随时可以恢复。
-        上传的文件不会被删除 —— 上传走内容哈希去重，同一个文件可能被多个活码共用，
+        回收站里的活码<b className="font-medium text-slate-500">不会被自动清理</b>，占用可忽略，需要时手动恢复或忽略即可。
+        上传的文件也不会被删除 —— 上传走内容哈希去重，同一个文件可能被多个活码共用，
         因此只解除引用、不清理物理文件。
       </p>
+
+      <QrPreviewModal
+        target={qrPreview}
+        onClose={() => setQrPreview(null)}
+        onNotice={flash}
+        onError={setError}
+      />
     </div>
   );
 }

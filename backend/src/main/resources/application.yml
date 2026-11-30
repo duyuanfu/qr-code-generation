@@ -3,7 +3,13 @@ server:
   servlet:
     encoding:
       charset: UTF-8
-      force: true
+      # 只强制「请求」按 UTF-8 解析；响应侧**不能**统一加 charset。
+      # 原来的 force: true 会把所有响应都拼成 `video/mp4;charset=UTF-8`，
+      # 连 /uploads/** 的 mp4/pdf/图片也逃不掉 —— 严格按 MIME 匹配的
+      # 安卓系统播放器会认不出这个类型，直接拒绝播放（小米/微信常见）。
+      # JSON 的 charset 由 Jackson 自己写，不依赖这个开关。
+      force-request: true
+      force-response: false
   tomcat:
     # 关键：请求体被拒绝（超过上限）时，Tomcat 默认只吞掉 2MB 剩余数据就断连接，
     # 浏览器正在上传的大文件会被 RST，前端只能看到 "Failed to fetch"，拿不到 413。

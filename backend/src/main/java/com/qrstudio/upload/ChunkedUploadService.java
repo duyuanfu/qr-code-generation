@@ -81,6 +81,9 @@ public class ChunkedUploadService {
     /** 合并后的视频若 moov 在尾部，交给它重封装一份可边下边播的副本 */
     private final Mp4Faststart mp4Faststart;
 
+    /** H.265（iPhone 默认格式）在微信/小米浏览器上放不了，交给它在后台转 H.264 */
+    private final VideoCompat videoCompat;
+
     @Value("${app.upload.dir:data/uploads}")
     private String uploadDirPath;
 
@@ -266,6 +269,12 @@ public class ChunkedUploadService {
                 Files.move(tempFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
             tempFile = null;
+
+            // 6. 编码兼容：iPhone 默认录的 H.265 在微信 / 小米浏览器上放不出来，
+            //    这一步只提交后台任务立即返回 —— 242MB 转码要几分钟，同步做必被
+            //    Cloudflare 的 100 秒超时掐成 524。去重命中时也要提交：
+            //    上一次可能转了但失败，或者根本还没轮到这个文件。
+            videoCompat.submitIfNeeded(targetFile, ext);
 
             discardChunks(uploadId); // 分片目录已经没用了，合并成功就立刻清掉
             log.info("分片上传完成：{}（{} 字节，{} 片）-> {}", session.fileName(),

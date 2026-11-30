@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Download } from 'lucide-react';
 
 interface MediaItem {
@@ -17,6 +17,17 @@ interface MobileVideoPlayerProps {
 }
 
 /**
+ * 起播看门狗时长。
+ *
+ * <p>安卓 / 微信 X5 遇到不支持的编码（典型是 iPhone 录的 H.265）时，
+ * 多数情况表现<b>不是</b>触发 onerror，而是「黑屏一直转圈」——
+ * 播放器既不报错也永远出不来第一帧。纯靠 onError 会给用户一个
+ * 看起来已经卡死的页面。所以这里加一个超时：超过这个时间还没拿到
+ * 元数据，就认定「这条大概率播不了」，把提示和下载入口顶上来。
+ */
+const PLAYBACK_WATCHDOG_MS = 8000;
+
+/**
  * 单条视频：预加载期给 16:9 占位，解码失败给明确提示。
  *
  * 没有占位时，<video> 在 metadata 到达前高度几乎为 0，
@@ -25,6 +36,33 @@ interface MobileVideoPlayerProps {
  */
 const VideoTile: React.FC<{ item: MediaItem; idx: number; title?: string }> = ({ item, idx, title }) => {
   const [failed, setFailed] = useState(false);
+  /** 超时仍没出画面 —— 大概率是编码不兼容，但保留播放器让用户自己再试 */
+  const [stalled, setStalled] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  const fileName = item.name || `video-${idx + 1}.mp4`;
+
+  useEffect(() => {
+    if (failed) return;
+    const timer = window.setTimeout(() => {
+      const v = videoRef.current;
+      // HAVE_CURRENT_DATA(2) 之前都还没有可显示的画面
+      if (v && v.readyState < 2 && v.paused) {
+        setStalled(true);
+      }
+    }, PLAYBACK_WATCHDOG_MS);
+    return () => window.clearTimeout(timer);
+  }, [failed]);
+
+  /** 用户点「重新加载」：清掉提示并让浏览器从头再拉一次 */
+  const retry = () => {
+    setStalled(false);
+    const v = videoRef.current;
+    if (v) {
+      v.load();
+      void v.play().catch(() => setStalled(true));
+    }
+  };
 
   if (failed) {
     return (
@@ -33,9 +71,17 @@ const VideoTile: React.FC<{ item: MediaItem; idx: number; title?: string }> = ({
           <rect x="2" y="5" width="20" height="14" rx="2" />
           <path d="m10 9 5 3-5 3V9Z" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
-        <span className="text-xs">这条视频暂时无法播放</span>
-        <a href={item.url} download={item.name || `video-${idx + 1}.mp4`} className="mt-1 text-xs font-medium text-white/85 underline underline-offset-2">
-          尝试直接下载
+        <span className="text-xs font-medium text-white/80">这条视频无法在当前浏览器播放</span>
+        <span className="max-w-[16rem] text-center text-[11px] leading-relaxed text-neutral-500">
+          常见原因是视频用了 H.265 编码，微信和部分安卓浏览器不支持。下载后用手机相册或系统播放器打开即可。
+        </span>
+        <a
+          href={item.url}
+          download={fileName}
+          className="mt-1 inline-flex min-h-[40px] items-center gap-1.5 rounded-full bg-white px-4 text-xs font-semibold text-neutral-900"
+        >
+          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+          下载视频
         </a>
       </div>
     );
@@ -44,6 +90,7 @@ const VideoTile: React.FC<{ item: MediaItem; idx: number; title?: string }> = ({
   return (
     <div className="relative w-full bg-black">
       <video
+        ref={videoRef}
         src={item.url}
         controls
         preload={idx === 0 ? 'metadata' : 'none'}
@@ -58,10 +105,40 @@ const VideoTile: React.FC<{ item: MediaItem; idx: number; title?: string }> = ({
         className="block max-h-app w-full bg-black object-contain"
         aria-label={item.name || title || `视频 ${idx + 1}`}
         onError={() => setFailed(true)}
+        onLoadedData={() => setStalled(false)}
+        onCanPlay={() => setStalled(false)}
       />
+
+      {/* 加载超时提示：不盖死播放器，用户仍可点原生控件自己重试 */}
+      {stalled && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/80 px-6 text-center">
+          <span className="text-xs font-medium text-white/90">视频加载不出来？</span>
+          <span className="max-w-[18rem] text-[11px] leading-relaxed text-neutral-400">
+            可能是 H.265 编码，微信 / 部分安卓浏览器不支持。可以点下面重新加载，或直接下载后用系统播放器打开。
+          </span>
+          <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={retry}
+              className="inline-flex min-h-[40px] items-center rounded-full border border-white/25 px-4 text-xs font-medium text-white/90"
+            >
+              重新加载
+            </button>
+            <a
+              href={item.url}
+              download={fileName}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-full bg-white px-4 text-xs font-semibold text-neutral-900"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              下载视频
+            </a>
+          </div>
+        </div>
+      )}
+
       <a
         href={item.url}
-        download={item.name || `video-${idx + 1}.mp4`}
+        download={fileName}
         aria-label={`下载${item.name || `视频 ${idx + 1}`}`}
         className="absolute right-2 top-2 inline-flex min-h-[44px] items-center gap-1.5 rounded-full bg-black/55 px-3 text-[11px] font-medium text-white/90 backdrop-blur active:bg-black/75"
       >

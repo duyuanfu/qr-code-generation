@@ -2,6 +2,7 @@ package com.qrstudio.controller;
 
 import com.qrstudio.common.FileValidator;
 import com.qrstudio.upload.Mp4Faststart;
+import com.qrstudio.upload.VideoCompat;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.*;
@@ -25,6 +26,9 @@ public class UploadController {
 
     /** 短视频（<4MB，走一次性上传）同样要修 moov，否则手机上一样黑屏 */
     private final Mp4Faststart mp4Faststart;
+
+    /** 一次性上传同样要做 H.265 → H.264 兼容，否则小体积 iPhone 视频在微信里照样黑屏 */
+    private final VideoCompat videoCompat;
 
     @Value("${app.upload.dir:data/uploads}")
     private String uploadDirPath;
@@ -98,6 +102,9 @@ public class UploadController {
                     Files.move(tempFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
                 }
                 tempFile = null;
+
+                // H.265 在微信 X5 / 小米浏览器上无法解码，后台排一次转码（不阻塞响应）
+                videoCompat.submitIfNeeded(targetFile, ext);
 
                 Map<String, Object> item = new LinkedHashMap<>();
                 item.put("id", UUID.randomUUID().toString().substring(0, 10));

@@ -332,6 +332,20 @@ w-max max-w-[calc(100vw-2rem)] -translate-x-1/2
 - 上传走 SHA-256 内容哈希去重，**同一个文件可能被多个活码引用**，删文件会让别的活码扫码 404。
   物理文件只能交给离线 GC（扫引用 + 定期清理），不做在删除路径里。
 
+**回收站没有自动过期**，只有 GIF 产物是 7 天（`GifCleanupTask`）。面板上已经把这一点写进
+卡片 hint（「不自动清理，可随时恢复」）和底部说明，避免运营以为「过几天系统会自己清掉」
+而不敢删。真要清理时按 `deleted_at < 90 天` 人工确认后物理删，仍然不要动 `scan_logs`。
+
+##### 每行的「二维码」按钮
+
+客户把码印到物料上之后经常回来要原图。列表每行给一个入口：点开弹窗，按 `style_config`
+**复现当时那张码**（不是重新生成一个默认样式的），支持下载 PNG 和复制链接。
+
+- 内容永远是 `origin + /q/{shortCode}` —— 活码换内容不换短码，已印刷的码不用换。
+- 样式按需从 `/api/admin/dynamic-qrs/{id}/qrcode` 取；老数据字段缺失时逐层回落到
+  `DEFAULT_STYLE_CONFIG`，否则 `qr-code-styling` 会在 `dotsOptions.type` 为 undefined 时抛错。
+- 回收站里的码也能看，但弹窗会提示「扫码 404，恢复后才能用」。
+
 所以这里不需要「输入短码二次确认」那种重交互 —— 反正是可逆的。
 
 
@@ -812,6 +826,7 @@ brief 的 0.42 / 0.30 是浅底素材上的结论。换到「白底 + 深色主�
 | GET/POST | `/api/admin/payment-config` | admin | 扫码提示文案与付费墙总开关 |
 | GET/POST | `/api/admin/payment-qr-codes` | admin | 各渠道收款码（`wechat` / `alipay`）图片与启停 |
 | GET | `/api/admin/dynamic-qrs` | admin | 活码清单（`daysLeft`/`status`/`showBrandHeader`/`scanCount`/`deletedAt`，供「活码管理」面板） |
+| GET | `/api/admin/dynamic-qrs/{id}/qrcode` | admin | 单条活码的二维码渲染参数 `{shortCode, styleConfig, deleted}`；列表接口刻意**不**返回 `style_config`（LONGTEXT，上百条太重），点开二维码时才按需取 |
 | POST | `/api/admin/dynamic-qrs/{id}` | admin | 改标题 / 描述 / 品牌栏开关（**不接受** contentType、mediaUrls） |
 | POST | `/api/admin/dynamic-qrs/{id}/renew` | admin | 续期，body `{months}`，默认 3；长期有效的码拒绝续期 |
 | POST | `/api/admin/dynamic-qrs/{id}/delete` | admin | 软删除进回收站（不删 scan_logs、不删物理文件） |
@@ -977,6 +992,50 @@ done
 ```
 
 对已经 faststart 的文件重跑也无害（结果相同），只是白花几秒。
+
+#### 视频编码：H.265（HEVC）在微信 / 小米上根本没法解码（`VideoCompat`）
+
+**现象**：moov 已经前置、Range 也返回 206、CF 缓存 HIT，但小米手机 / 微信里打开仍然
+黑屏、一直转圈，或者提示「无法播放此视频」。换浏览器、清缓存、重新扫码都没用。
+
+**根因不在传输，在编码**：iPhone 默认用「高效」格式录制，出来的是 **HEVC（H.265，`hvc1`）**。
+Safari / 桌面 Chrome 有系统解码器所以能放，但**微信 X5 内核与大量国产浏览器不具备 HEVC 解码能力**
+（专利授权问题，不是性能问题）。H.264（`avc1`）才是所有移动端的公共交集。
+
+判定方法（对线上文件直接看，不用下载整包）：
+
+```bash
+curl -s -r 0-300000 "<url>" -o /tmp/head.mp4        # moov 在前时，300KB 足够解析
+ffprobe -v error -select_streams v:0 -show_entries stream=codec_name \
+  -of default=noprint_wrappers=1:nokey=1 /tmp/head.mp4
+# hevc → 手机播不了；h264 → 编码没问题，去查 moov / Range / 网络
+```
+
+**修法**：上传完成后在后台把 HEVC 转成 H.264，**原地替换同名文件**（URL 不变，数据库不用改）。
+
+```
+-map 0:v:0 -map 0:a:0?        # 没有音轨也不能报错，? 是可选流
+-c:v libx264 -preset veryfast -crf 22
+-pix_fmt yuv420p -profile:v high -level 4.1   # 10bit/4:4:4 的源必须显式拉回 8bit 4:2:0
+-c:a aac -b:a 128k -ac 2
+-movflags +faststart          # 转码完顺手把 moov 前置，一步到位
+```
+
+设计上的几个决定：
+
+- **必须异步**。242MB/1080p 转码要几分钟，同步做会被 Cloudflare 的 100 秒超时掐成 524，
+  「上传成功」反而报错。`submitIfNeeded` 只入队立即返回，单线程串行跑（多线程只会互相抢 CPU）。
+- **幂等靠标记文件**：`xxx.mp4.h264` = 已确认兼容（或是 h264/vp9/av1 无需处理）；
+  `xxx.mp4.h265-failed` = 转过一次但失败，不再无限重试。两个标记存在就完全跳过。
+- **失败一律降级**：ffmpeg 缺失 / 超时（40 分钟）/ 退出码非 0，都保留原 HEVC 文件，绝不删。
+- **存量自动修复**：`@EventListener(ApplicationReadyEvent)` 启动 60 秒后扫一遍上传目录
+  （按体积升序，小的先修），老视频不用人工敲命令。`app.upload.transcode.scan-on-startup=false` 可关。
+- **磁盘峰值翻倍**：转码期间原文件与输出文件共存，500MB 的文件需要 1GB 空闲。
+
+**还有一个坑：`Content-Type: video/mp4;charset=UTF-8`。** `server.servlet.encoding.force: true`
+会给**所有**响应（含 `/uploads/**` 的 mp4 / pdf / 图片）拼上 charset，严格按 MIME 匹配的
+安卓系统播放器会认不出这个类型。现在改成 `force-request: true` + `force-response: false`：
+请求侧仍然强制 UTF-8，响应侧的 charset 交给 Jackson 自己写。
 
 #### 大文件上传的两个必踩坑
 

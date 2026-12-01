@@ -10,6 +10,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.io.File;
@@ -42,6 +43,7 @@ public class PdfStampController {
 
     @GetMapping("/api/qr/{shortCode}/doc.pdf")
     public void doc(@PathVariable("shortCode") String shortCode,
+                    @RequestParam(name = "download", required = false) String download,
                     HttpServletRequest request,
                     HttpServletResponse response) throws IOException {
         DynamicQr qr = dynamicQrMapper.selectOne(
@@ -75,7 +77,34 @@ public class PdfStampController {
             return;
         }
 
+        /*
+         * 下载：走同一个 URL 加 ?download=1，而不是另开一个端点。
+         *
+         * 理由和「预览与打印同一份字节」一样 —— 下载出去的文件必须带码，
+         * 而且必须和用户屏幕上看到的是同一份缓存产物（同一个 v）。
+         * 单独开 /download 端点只会多出一条能绕开盖章的路。
+         */
+        if (isDownload(download)) {
+            response.setHeader("Content-Disposition", attachment(prepared.downloadName()));
+        }
+
         send(prepared.file(), request, response);
+    }
+
+    private boolean isDownload(String value) {
+        return value != null && (value.isEmpty() || "1".equals(value)
+                || "true".equalsIgnoreCase(value) || "yes".equalsIgnoreCase(value));
+    }
+
+    /**
+     * 中文文件名必须同时给两个 filename：老客户端读 {@code filename}，
+     * 支持 RFC 5987 的读 {@code filename*}。只给前者会变成一串问号。
+     */
+    private String attachment(String name) {
+        String ascii = name.replaceAll("[^\\x20-\\x7E]", "_").replace("\"", "_");
+        String encoded = java.net.URLEncoder.encode(name, java.nio.charset.StandardCharsets.UTF_8)
+                .replace("+", "%20");
+        return "attachment; filename=\"" + ascii + "\"; filename*=UTF-8''" + encoded;
     }
 
     private void send(File file, HttpServletRequest request, HttpServletResponse response) throws IOException {

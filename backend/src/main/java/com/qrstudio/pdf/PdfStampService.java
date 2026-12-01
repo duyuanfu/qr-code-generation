@@ -75,6 +75,22 @@ public class PdfStampService {
      */
     private static final long MAX_SOURCE_BYTES = 100L * 1024 * 1024;
 
+    /** A4 短边（210mm）的 pt 值，用来判断「这张纸比 A4 大多少倍」 */
+    private static final double A4_SHORT_SIDE_PT = 210 * PT_PER_MM;
+
+    /**
+     * 页面放大系数上限。
+     *
+     * <p>超过 4 倍 A4 就不是「纸」而是海报 / 工程图了，再等比放大会让码占掉半页。
+     */
+    private static final double MAX_PAGE_SCALE = 4.0;
+
+    /**
+     * 盖章几何版本。改动「码画在哪、画多大」的任何计算后 +1：
+     * 它进缓存键，旧版本产物自动作废，否则用户清缓存前看到的还是老位置。
+     */
+    private static final int GEOMETRY_VERSION = 2;
+
     private final ObjectMapper objectMapper;
 
     @Value("${app.upload.dir:data/uploads}")
@@ -90,8 +106,8 @@ public class PdfStampService {
     /** 同一个缓存键只允许一个线程生成，避免两个用户同时扫码时写出半截文件 */
     private final Map<String, ReentrantLock> locks = new ConcurrentHashMap<>();
 
-    /** prepare() 的返回：要发出去的文件 + 缓存校验值 + 是否是盖章版 */
-    public record Prepared(File file, String etag, boolean stamped) {
+    /** prepare() 的返回：要发出去的文件 + 缓存校验值 + 是否是盖章版 + 下载时的文件名 */
+    public record Prepared(File file, String etag, boolean stamped, String downloadName) {
     }
 
     @PostConstruct
@@ -151,26 +167,28 @@ public class PdfStampService {
         }
         PdfStampLayout layout = layoutOf(qr);
         if (layout == null) {
-            return new Prepared(source.file(), DigestUtils.sha256Hex(source.name()), false);
+            return new Prepared(source.file(), DigestUtils.sha256Hex(source.name()), false,
+                    downloadName(source));
         }
         if (source.file().length() > MAX_SOURCE_BYTES) {
             log.warn("PDF 体积 {} MB 超过盖章上限，直接发原件：{}",
                     source.file().length() / 1024 / 1024, source.name());
-            return new Prepared(source.file(), DigestUtils.sha256Hex(source.name()), false);
+            return new Prepared(source.file(), DigestUtils.sha256Hex(source.name()), false,
+                    downloadName(source));
         }
 
         String version = version(layout, source);
         File target = new File(stampDirPath, qr.getShortCode() + "-" + version + ".pdf");
         if (target.isFile() && target.length() > 0) {
             touchIfStale(target);
-            return new Prepared(target, version, true);
+            return new Prepared(target, version, true, downloadName(source));
         }
 
         ReentrantLock lock = locks.computeIfAbsent(target.getName(), k -> new ReentrantLock());
         lock.lock();
         try {
             if (target.isFile() && target.length() > 0) {
-                return new Prepared(target, version, true);
+                return new Prepared(target, version, true, downloadName(source));
             }
             // 临时名带随机后缀：即使锁出现了「两个线程各拿一把」的极端情况，
             // 也不会两路同时写同一个 .tmp 把对方写坏。原子 move 保证读到的要么没有、要么完整。
@@ -186,14 +204,16 @@ public class PdfStampService {
                 log.info("PDF 盖章完成：{}（{}，{} mm，{}）", target.getName(),
                         layout.allPages() ? "全部页" : "首页",
                         Math.round(layout.widthMm()), layout.preset());
-                return new Prepared(target, version, true);
+                return new Prepared(target, version, true, downloadName(source));
             } catch (Exception e) {
                 Files.deleteIfExists(tmp.toPath());
                 log.warn("PDF 盖章失败，本次改为发原件（{}）：{}", source.name(), e.getMessage());
-                return new Prepared(source.file(), DigestUtils.sha256Hex(source.name()), false);
+                return new Prepared(source.file(), DigestUtils.sha256Hex(source.name()), false,
+                        downloadName(source));
             }
         } catch (IOException e) {
-            return new Prepared(source.file(), DigestUtils.sha256Hex(source.name()), false);
+            return new Prepared(source.file(), DigestUtils.sha256Hex(source.name()), false,
+                    downloadName(source));
         } finally {
             lock.unlock();
             // 用完就摘掉锁对象，否则每个版本都会在 map 里留一个永久节点
@@ -272,11 +292,25 @@ public class PdfStampService {
         float vw = swapped ? pageH : pageW;
         float vh = swapped ? pageW : pageH;
 
-        float size = (float) (layout.widthMm() * PT_PER_MM);
+        /*
+         * 页面放大系数。
+         *
+         * 面板里的 mm 是「A4 上的 mm」：25mm 码在 A4 上占短边 12%，扫出来、打出来都刚好。
+         * 但扫描件 / 工程导出常把页面做成像素当 pt —— 一页 A4 扫描存成 2264×3172pt
+         * （≈798×1119mm）。这时固定 25mm 只占短边 3%，10mm 内边距缩到屏幕上一两个像素，
+         * 看着就是「码贴在右边缘上」。
+         *
+         * 所以按短边的比值等比放大：这类页面放大 3.8 倍后，屏幕上和 A4 原稿长得一样，
+         * 打印时不管缩放到哪种纸张，印出来的仍是 25mm / 10mm。
+         */
+        float pageScale = (float) Math.max(1.0,
+                Math.min(MAX_PAGE_SCALE, Math.min(vw, vh) / A4_SHORT_SIDE_PT));
+
+        float size = (float) (layout.widthMm() * PT_PER_MM * pageScale);
         // 页面小到放不下时按比例的 60% 收，宁可小一点也不能盖住整页正文
         size = Math.min(size, Math.min(vw, vh) * 0.6f);
 
-        float[] point = visualOrigin(layout, vw, vh, size);
+        float[] point = visualOrigin(layout, vw, vh, size, pageScale);
         float vx = point[0];
         float vy = point[1];
 
@@ -340,9 +374,13 @@ public class PdfStampService {
     /**
      * 视觉坐标下的左下角（原点左下、y 向上）。
      * 预设位用固定 10mm 内边距；自定义用「距左上角的 mm」，与用户填的一致。
+     *
+     * @param scale 页面放大系数（见 {@link #stamp} 里的说明）。所有 mm 都乘它，
+     *              保证大页面上的留白与 A4 原稿比例一致 —— 否则「10mm 边距」
+     *              在一张 800mm 宽的扫描页上等于贴边。
      */
-    private float[] visualOrigin(PdfStampLayout layout, float vw, float vh, float size) {
-        float margin = (float) (PdfStampLayout.PRESET_MARGIN_MM * PT_PER_MM);
+    private float[] visualOrigin(PdfStampLayout layout, float vw, float vh, float size, float scale) {
+        float margin = (float) (PdfStampLayout.PRESET_MARGIN_MM * PT_PER_MM * scale);
         float x;
         float y; // 视觉坐标（y 向上）下的下边
         switch (layout.preset()) {
@@ -380,8 +418,8 @@ public class PdfStampService {
             }
             default -> {
                 // 自定义：offsetY 是从页面顶部往下量的
-                x = (float) (layout.offsetXMm() * PT_PER_MM);
-                y = vh - (float) (layout.offsetYMm() * PT_PER_MM) - size;
+                x = (float) (layout.offsetXMm() * PT_PER_MM * scale);
+                y = vh - (float) (layout.offsetYMm() * PT_PER_MM * scale) - size;
             }
         }
         x = Math.max(0, Math.min(x, vw - size));
@@ -408,8 +446,35 @@ public class PdfStampService {
     }
 
     private String version(PdfStampLayout layout, Source source) {
-        String seed = qrContent(source.shortCode()) + "|" + layout.versionSeed() + "|" + source.name();
+        String seed = GEOMETRY_VERSION + "|" + qrContent(source.shortCode()) + "|"
+                + layout.versionSeed() + "|" + source.name();
         return DigestUtils.sha256Hex(seed).substring(0, 12);
+    }
+
+    /**
+     * 下载时给浏览器的文件名。
+     *
+     * <p>不能用 {@code source.name()} —— 那是磁盘上的 SHA-256 文件名，
+     * 用户存下来得到一串 64 位十六进制。要的是上传时的原名。
+     *
+     * <p>清洗是必须的：这个值来自用户设备的 {@code media_urls}，
+     * 里面可能有 {@code /}、引号、控制字符；直接拼进 {@code Content-Disposition}
+     * 轻则文件名错乱，重则能注入额外的响应头。
+     */
+    private String downloadName(Source source) {
+        String raw = source.displayName() == null ? "" : source.displayName().trim();
+        String name = raw.replaceAll("[\\\\/:*?\"<>|\\r\\n\\t\\u0000-\\u001f]", "_").trim();
+        if (name.isEmpty()) {
+            name = "document-" + source.shortCode();
+        }
+        if (!name.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf")) {
+            name = name + ".pdf";
+        }
+        // 留出 .pdf 与去重后缀的余量，避免某些系统 255 字节上限截断
+        if (name.length() > 80) {
+            name = name.substring(0, 76) + ".pdf";
+        }
+        return name;
     }
 
     private void touchIfStale(File file) {
@@ -422,8 +487,8 @@ public class PdfStampService {
         }
     }
 
-    /** 一份源 PDF：磁盘文件 + 逻辑文件名（决定缓存键）+ shortCode */
-    private record Source(File file, String name, String shortCode) {
+    /** 一份源 PDF：磁盘文件 + 逻辑文件名（决定缓存键）+ shortCode + 上传时的原名（决定下载名） */
+    private record Source(File file, String name, String shortCode, String displayName) {
     }
 
     private Source resolveSource(DynamicQr qr) {
@@ -450,7 +515,8 @@ public class PdfStampService {
                     return null;
                 }
                 File file = new File(uploadDirPath, name);
-                return file.isFile() ? new Source(file, name, qr.getShortCode()) : null;
+                String displayName = item.path("name").asText("");
+                return file.isFile() ? new Source(file, name, qr.getShortCode(), displayName) : null;
             }
         } catch (Exception e) {
             log.warn("media_urls 解析失败，跳过盖章（shortCode={}）：{}", qr.getShortCode(), e.getMessage());

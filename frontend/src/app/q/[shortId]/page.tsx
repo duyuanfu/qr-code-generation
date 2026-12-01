@@ -148,7 +148,10 @@ export default async function MobileLandingPage({ params }: Props) {
             * 否则用户屏幕上看到没码、打出来有码（或反过来），等着被问「我的码呢」。
             * 后端没开盖章时 pdfStampUrl 为 null，退回原始文件。
             */}
-          <MobilePdfCanvasViewer pdfUrl={qr.pdfStampUrl || pdfItem.url} />
+          <MobilePdfCanvasViewer
+            pdfUrl={qr.pdfStampUrl || pdfItem.url}
+            downloadName={pdfItem.name || (qr.title ? `${qr.title}.pdf` : undefined)}
+          />
         </div>
         {expiryPill}
       </main>

@@ -841,6 +841,12 @@ pdf-stamp 是纯缓存，删了能重建，`PdfStampCleanupTask` 每天 04:40 �
 |---|---|
 | CropBox ≠ MediaBox | 按 `CropBox`（可视区）算边距，坐标再加 `CropBox` 左下偏移。印刷件 MediaBox 常带出血 |
 | `/Rotate 90/270` | 视觉宽高互换，并用变换矩阵把「码的局部坐标」映射到页面用户空间（`a,b,c,d,e,f` 四组常量）。只按页面宽高算会得到一张侧躺的码 |
+| 页面尺寸不是真 A4 | 面板里的 mm 是「A4 上的 mm」，服务端按 `短边 / 595.28pt` 求出 `pageScale`（夹在 1~4）把边距、码宽、自定义偏移**一起放大** |
+
+第三条是实打实踩出来的：Photoshop 导出的 A4 扫描件常把像素当 pt 写进 MediaBox —— 一页 2264×3172pt（≈798×1119mm）。
+固定 25mm 只占短边 3%、10mm 边距在手机上就一两个像素，用户的原话是「二维码太靠右边了」。
+等比放大 3.8 倍后，屏幕上和 A4 原稿长得一样，打印时不管缩到哪种纸张，印出来仍是 25mm / 10mm。
+改了这套几何算法必须 `+1` `PdfStampService.GEOMETRY_VERSION`，否则用户拿到的还是老缓存。
 
 验证方式：把盖章后的页面用 PDFBox 渲染成 300dpi 位图，再用 ZXing 解码，并检查 `ResultPoint` 的
 质心落在预期角落。本项目实测 0°/90°/180°/270° 与 CropBox 偏移页全部通过 —— 注意 ZXing 解整页大图
@@ -862,6 +868,14 @@ curl -sI "https://qr.trythis.pw/api/qr/<shortCode>/doc.pdf" | grep -i x-pdf-stam
 curl -s -D - -o /dev/null -r 0-1023 "…/doc.pdf" | grep -i content-range            # 期望 206
 ```
 
+**下载**：同一个 URL 加 `?download=1`，不另开端点 —— 另开就等于多一条绕开盖章的路。
+后端补 `Content-Disposition: attachment`（中文名同时给 `filename` 与 RFC 5987 的 `filename*`，
+只给前者在部分客户端会变成一串问号），文件名取 `media_urls[].name` 并清洗 `/ \ : * ? " < > |` 与控制字符。
+`Range` 与 `ETag` 照常工作：`?download=1` + `Range` 返回 206，客户端仍可断点续传。
+
+前端落地点在 `MobilePdfCanvasViewer` 右下角常驻胶囊按钮（PDF 页上没有别的可点的东西，藏起来等于没有），
+微信内置浏览器不认 `<a download>`，点击后给一条「在浏览器中打开」的提示。
+
 **配置**：`PUBLIC_BASE_URL`（默认 `https://qr.trythis.pw`）。码里必须是绝对地址，且**不能从请求头推导** ——
 浏览器先到 Next，rewrite 反代会改写 Host，算出来会指到后端内网地址。本地 dev profile 覆盖成
 `http://localhost:3001`。
@@ -880,7 +894,7 @@ curl -s -D - -o /dev/null -r 0-1023 "…/doc.pdf" | grep -i content-range       
 | POST | `/api/auth/logout` | 匿名 | 清 Cookie |
 | POST | `/api/qr/dynamic` | 可能需付费 | 创建活码，返回 `{id, shortCode}` |
 | GET | `/api/qr/dynamic/{shortCode}` | 公开 | 落地页取数，**副作用：写一条 scan_log**；返回 `pdfStampUrl`（null = 不盖章） |
-| GET | `/api/qr/{shortCode}/doc.pdf?v=` | 公开 | PDF 盖章版（见 §5.7）。支持 `Range`/`ETag`，`X-Pdf-Stamp: on\|off`，关掉盖章时直接发原件 |
+| GET | `/api/qr/{shortCode}/doc.pdf?v=` | 公开 | PDF 盖章版（见 §5.7）。支持 `Range`/`ETag`，`X-Pdf-Stamp: on\|off`，关掉盖章时直接发原件；加 `?download=1` 返回 `Content-Disposition: attachment` |
 | POST | `/api/upload` | 公开 | 多文件上传（≤ 4MB 走这条），见 §8 |
 | POST | `/api/upload/chunk/init` | 登录 | 分片上传开会话：`{fileName, fileSize, contentType}` → `{uploadId, chunkSize, totalChunks}` |
 | PUT | `/api/upload/chunk` | 登录 | 传一片：query `uploadId` + `index`，body 是裸字节（`application/octet-stream`） |

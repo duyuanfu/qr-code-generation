@@ -4,6 +4,8 @@ import React, { useEffect, useRef, useState } from 'react';
 
 interface MobilePdfCanvasViewerProps {
   pdfUrl: string;
+  /** 下载时希望得到的文件名；/uploads 原件没有响应头，只能靠 <a download> */
+  downloadName?: string;
 }
 
 /**
@@ -80,10 +82,16 @@ interface PdfJsLike {
   getDocument: (opts: Record<string, unknown>) => { promise: Promise<PdfDocLike> };
 }
 
-export const MobilePdfCanvasViewer: React.FC<MobilePdfCanvasViewerProps> = ({ pdfUrl }) => {
+export const MobilePdfCanvasViewer: React.FC<MobilePdfCanvasViewerProps> = ({ pdfUrl, downloadName }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  /**
+   * 微信内置浏览器不认 <a download>：点下去常见两种表现 ——
+   * 要么什么都不发生，要么把 PDF 显示成一串「文件已开始下载」的空提示。
+   * 这时唯一出路是「在浏览器中打开」，所以点完给一句说明，而不是让用户以为按钮坏了。
+   */
+  const [wechatHint, setWechatHint] = useState(false);
   /**
    * 仅在「宽度真的变了」时更新（横竖屏切换）。
    * 移动端地址栏收起也会触发 resize，但那只改高度，跟着重画等于白烧一遍 CPU。
@@ -216,6 +224,23 @@ export const MobilePdfCanvasViewer: React.FC<MobilePdfCanvasViewerProps> = ({ pd
     };
   }, [pdfUrl, layoutWidth]);
 
+  /**
+   * 下载地址 = 预览地址 + download=1。
+   *
+   * 同一个 URL 加参数，而不是另拼一个 /uploads 的直链：后端认这个参数后会补
+   * `Content-Disposition: attachment`，落到手机上的是用户屏幕上这份**带码**的 PDF，
+   * 而不是原件。`?v=` 也一并带着，命中同一份盖章缓存。
+   */
+  const downloadUrl = `${pdfUrl}${pdfUrl.includes('?') ? '&' : '?'}download=1`;
+
+  const handleDownload = () => {
+    if (typeof navigator === 'undefined') return;
+    if (/MicroMessenger/i.test(navigator.userAgent)) {
+      setWechatHint(true);
+      window.setTimeout(() => setWechatHint(false), 5000);
+    }
+  };
+
   return (
     <div className="w-full min-h-screen bg-white flex flex-col items-center m-0 p-0 overflow-x-hidden">
       {/* Loading state */}
@@ -230,19 +255,60 @@ export const MobilePdfCanvasViewer: React.FC<MobilePdfCanvasViewerProps> = ({ pd
       {error && (
         <div className="p-8 flex flex-col items-center text-center my-auto">
           <p className="text-sm text-slate-700 mb-3">{error}</p>
-          <a
-            href={pdfUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="px-4 py-2 bg-blue-600 text-white rounded-xl text-xs font-semibold shadow-sm"
-          >
-            直接全屏打开 PDF
-          </a>
+          <div className="flex items-center gap-2">
+            <a
+              href={pdfUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="px-4 py-2 bg-blue-600 text-white rounded-xl text-xs font-semibold shadow-sm"
+            >
+              直接全屏打开 PDF
+            </a>
+            <a
+              href={downloadUrl}
+              download={downloadName || 'document.pdf'}
+              onClick={handleDownload}
+              className="px-4 py-2 bg-white text-slate-700 border border-slate-300 rounded-xl text-xs font-semibold shadow-sm"
+            >
+              下载到本地
+            </a>
+          </div>
         </div>
       )}
 
       {/* Pages Container - 100% Screen Width, Zero Padding */}
       <div ref={containerRef} className="w-full flex flex-col m-0 p-0" />
+
+      {/*
+        * 常驻右下角的下载按钮。
+        *
+        * 为什么不像图片那样只在悬停时出现：PDF 页面上没有其它可点的东西，
+        * 用户扫完码最想要的就是「存下来 / 转发给同事」，藏起来等于没有。
+        * 圆角胶囊 + 半透明深色底，压在正文上也能看清，且离页面底边留出安全区。
+        */}
+      <a
+        href={downloadUrl}
+        download={downloadName || 'document.pdf'}
+        onClick={handleDownload}
+        aria-label={downloadName ? `下载 ${downloadName}` : '下载这份文档'}
+        className="fixed right-3 z-40 inline-flex h-11 items-center gap-1.5 rounded-full bg-slate-900/80 px-4 text-xs font-semibold text-white shadow-lg backdrop-blur transition-transform active:scale-95"
+        style={{ bottom: 'calc(var(--safe-bottom) + 1rem)' }}
+      >
+        <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+          <path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+        下载
+      </a>
+
+      {wechatHint && (
+        <div
+          className="fixed inset-x-4 z-40 rounded-xl bg-slate-900/90 px-3 py-2 text-center text-[11px] leading-relaxed text-white shadow-lg backdrop-blur"
+          style={{ bottom: 'calc(var(--safe-bottom) + 4.5rem)' }}
+          role="status"
+        >
+          若没有开始下载，请点右上角「···」→ 在浏览器中打开后再下载
+        </div>
+      )}
     </div>
   );
 };

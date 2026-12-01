@@ -18,6 +18,9 @@ import java.util.Locale;
  *
  * <p>预设位固定用 10mm 内边距，不开放配置：二维码必须离开裁切线，
  * 留一个能被手指捏住的边距，比多一个滑杆有用。
+ * 注意这个 10mm（以及下面的 {@code widthMm}）都按「A4 上的 mm」理解：
+ * 页面比 A4 大多少倍，{@link PdfStampService} 就等比放大多少倍，
+ * 否则一页把像素当 pt 存的扫描件（短边 800mm）上，10mm 边距等于贴边。
  */
 public record PdfStampLayout(
         Preset preset,
@@ -48,7 +51,7 @@ public record PdfStampLayout(
 
     /** 25mm ≈ 一枚硬币，A4 上不抢版面，手机 20cm 外能扫 */
     public static final double DEFAULT_WIDTH_MM = 25;
-    /** 预设位到页面边缘的距离 */
+    /** 预设位到页面边缘的距离（A4 基准，大页面会由服务端等比放大） */
     public static final double PRESET_MARGIN_MM = 10;
     /**
      * 最小 18mm：二维码是 37 模块（29 + 4 边静区 ×2），18mm 下每模块约 0.49mm，

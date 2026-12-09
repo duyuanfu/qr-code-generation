@@ -38,8 +38,13 @@ public class GifExportService {
     /** 预检轻得多，但也不能放任刷 */
     private static final int PRECHECK_SLOTS = 3;
 
-    /** 总渲染次数上限，防止「降画布之后又不可扫」来回震荡 */
-    private static final int MAX_ATTEMPTS = 6;
+    /**
+     * 压体积时画布的下限。
+     *
+     * <p>再小就不是「省体积」而是「毁可扫性」了：800→512 已经把 320px 的码缩到 205px，
+     * 再往下密集码必挂。超了就在结果里说明，不硬压。
+     */
+    private static final int MIN_CANVAS = 512;
 
     private static final long MB = 1024L * 1024L;
 
@@ -215,7 +220,28 @@ public class GifExportService {
             Path outFile = outputFile(order, opts);
             Files.createDirectories(outFile.getParent());
 
-            Attempt attempt = renderWithFallback(opts, bg, qr, outFile);
+            /*
+             * 单帧探路，把「要不要调参数」放在整片渲染之前判断。
+             *
+             * 一次整片渲染约 10s（117 帧 + 一次编码），而判断一帧只要 0.3s。
+             * 旧流程是「先渲一遍，不行再改参数重渲」，扫不出来的素材等于白渲一次；
+             * 现在先用一帧看结论，够就原样渲，不够就带着新参数渲 —— 全程只渲一次。
+             */
+            String presetNote = null;
+            if (!renderLastFrame(opts, bg, qr).allPass()) {
+                Suggestion fixed = probe(opts, bg, qr);
+                if (fixed != null) {
+                    opts.setCornerMult(fixed.cornerMult());
+                    opts.setQrOpacity(fixed.qrOpacity());
+                    opts.setQrSize(fixed.qrSize());
+                    presetNote = "可扫性预判未过，已自动改用：四角 " + round2(fixed.cornerMult())
+                            + " / 浓度 " + Math.round(fixed.qrOpacity() * 100)
+                            + "% / 边长 " + fixed.qrSize();
+                    log.info("GIF {}", presetNote);
+                }
+            }
+
+            Attempt attempt = renderWithFallback(opts, bg, qr, outFile, presetNote);
 
             boolean scanPassed = attempt.outcome().report().allPass();
             if (!scanPassed) {
@@ -247,7 +273,9 @@ public class GifExportService {
             meta.put("duration", round2(attempt.outcome().frames() / (double) GifOptions.FPS));
             meta.put("bytes", attempt.outcome().bytes());
             meta.put("qrBox", attempt.outcome().qrBox());
-            meta.put("qrSize", opts.qrPixels());
+            // 用产物里量出来的实际边长，而不是拿用户输入再乘一遍：
+            // 压画布之后 qrPixels 会跟着缩，报原值会和文件里看到的对不上
+            meta.put("qrSize", attempt.outcome().qrBox()[2]);
             meta.put("qrOpacity", round2(opts.getQrOpacity()));
             meta.put("cornerMult", round2(opts.getCornerMult()));
             meta.put("blur", round2(opts.blurRadius()));
@@ -280,75 +308,58 @@ public class GifExportService {
     }
 
     /**
-     * 渲染 + 自动回退 + 体积控制。
+     * 渲染 + 体积控制 + 可扫性兜底。
      *
-     * <p>两个目标可能互相拉扯：降画布省体积会让二维码实际像素变小、更容易扫不出。
-     * 所以放在同一个循环里统一决策，而不是先修 A 再修 B。
+     * <p>正常情况只有**一次**整片渲染：参数在 {@code generate} 里已经用单帧探过路，
+     * 这里只处理两件必须看真实产物才知道的事 ——
+     * 文件体积、以及「单帧能扫 ≠ 成品能扫」的偶发偏差。两者各最多补渲一次，
+     * 所以整片渲染上限是 3 次。
+     *
+     * <p>早先这里是「每次失败都重渲整片」的六轮循环：一份扫不出来的素材要跑 6 × 6s ≈ 37s，
+     * 越过 Next dev 代理的 30s 上限，前端拿到的是一句没有上下文的 500 —— 用户以为坏了，
+     * 其实文件早就生成好了。调参数本来只需要看一帧，用 {@link #probe} 探路就够。
      */
-    private Attempt renderWithFallback(GifOptions opts, BufferedImage bg, BufferedImage qr, Path outFile)
-            throws IOException {
+    private Attempt renderWithFallback(GifOptions opts, BufferedImage bg, BufferedImage qr, Path outFile,
+                                       String presetNote) throws IOException {
         GifOptions cur = opts.copy();
         List<String> logLines = new ArrayList<>();
         List<String> warnings = new ArrayList<>();
+        if (presetNote != null) {
+            logLines.add(presetNote);
+        }
         long hardMax = (long) (cur.getTargetSizeMb() * MB);
 
-        GifRenderService.Outcome out = null;
-        for (int i = 0; i < MAX_ATTEMPTS; i++) {
-            out = renderService.render(cur, bg, qr, outFile);
+        GifRenderService.Outcome out = renderService.render(cur, bg, qr, outFile);
 
-            boolean scanOk = out.report().allPass();
-            boolean sizeOk = out.bytes() <= hardMax;
-
-            if (scanOk && sizeOk) {
-                break;
-            }
-            if (!scanOk) {
-                String desc = escalate(cur);
-                if (desc == null) {
-                    break;
-                }
-                logLines.add("第 " + (i + 2) + " 次：" + desc);
-                continue;
-            }
-            // 能扫但超体积：降画布。降到 512 还超就认了，硬压会牺牲可扫性
-            if (cur.getOutputSize() <= 512) {
-                warnings.add("体积 " + formatMb(out.bytes()) + "MB 超出目标 " + cur.getTargetSizeMb() + "MB，已到最小画布");
-                break;
-            }
-            int next = Math.max(512, (int) Math.round(cur.getOutputSize() * 0.86));
-            logLines.add("第 " + (i + 2) + " 次：体积超限，画布 " + cur.getOutputSize() + " → " + next);
+        // ① 体积超目标：降一档画布再渲一次。降到 512 还超就认了，硬压会牺牲可扫性
+        if (out.bytes() > hardMax && cur.getOutputSize() > MIN_CANVAS) {
+            int next = Math.max(MIN_CANVAS, (int) Math.round(cur.getOutputSize() * 0.86));
+            logLines.add("体积 " + formatMb(out.bytes()) + "MB 超出目标 " + cur.getTargetSizeMb()
+                    + "MB，画布 " + cur.getOutputSize() + " → " + next);
             cur.setOutputSize(next);
+            out = renderService.render(cur, bg, qr, outFile);
+        }
+        if (out.bytes() > hardMax) {
+            warnings.add("体积 " + formatMb(out.bytes()) + "MB 超出目标 "
+                    + cur.getTargetSizeMb() + "MB（画布已压到 " + cur.getOutputSize()
+                    + "，再小就扫不出来了）");
+        }
+
+        // ② 可扫性不达标：先用单帧探路定参数，再补渲一次整片
+        if (!out.report().allPass()) {
+            Suggestion fixed = probe(cur, bg, qr);
+            if (fixed != null) {
+                cur.setCornerMult(fixed.cornerMult());
+                cur.setQrOpacity(fixed.qrOpacity());
+                cur.setQrSize(fixed.qrSize());
+                logLines.add("可扫性未过，按单帧预判改为：四角 " + round2(fixed.cornerMult())
+                        + " / 浓度 " + Math.round(fixed.qrOpacity() * 100)
+                        + "% / 边长 " + fixed.qrSize());
+                out = renderService.render(cur, bg, qr, outFile);
+            }
         }
 
         return new Attempt(out, logLines, warnings);
-    }
-
-    /**
-     * 回退一级，返回给用户看的描述；已无路可退返回 null。
-     *
-     * <p>顺序与 brief 不同：实测真实素材上先失败的是四角定位（0.30 太淡），
-     * 先加不透明度只会把整块码提亮、白斑更明显，却仍卡在定位上，白走三四轮。
-     */
-    private String escalate(GifOptions cur) {
-        if (cur.getCornerMult() < 0.99) {
-            double v = Math.min(1.0, cur.getCornerMult() + 0.25);
-            String desc = "四角系数 " + round2(cur.getCornerMult()) + " → " + round2(v);
-            cur.setCornerMult(v);
-            return desc;
-        }
-        if (cur.getQrOpacity() < 0.99) {
-            double v = Math.min(1.0, cur.getQrOpacity() + 0.15);
-            String desc = "二维码不透明度 " + round2(cur.getQrOpacity()) + " → " + round2(v);
-            cur.setQrOpacity(v);
-            return desc;
-        }
-        if (cur.getQrSize() < 540) {
-            int v = Math.min(540, cur.getQrSize() + 40);
-            String desc = "二维码边长 " + cur.getQrSize() + " → " + v;
-            cur.setQrSize(v);
-            return desc;
-        }
-        return null;
     }
 
     // ------------------------------------------------------------------

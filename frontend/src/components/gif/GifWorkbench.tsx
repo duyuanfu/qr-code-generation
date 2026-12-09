@@ -311,7 +311,7 @@ export const GifWorkbench: React.FC = () => {
           {busy ? (
             <>
               <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-              正在生成，约需 6~10 秒…
+              正在生成，约需 10~20 秒，请不要关闭页面…
             </>
           ) : (
             <>

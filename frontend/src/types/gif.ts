@@ -43,6 +43,12 @@ export const DEFAULT_GIF_PARAMS: GifParams = {
 /** 后端 GifOptions 的常量，前端预览要用同一套时间轴 */
 export const GIF_FPS = 25;
 
+/**
+ * 预检的返回结构。
+ *
+ * 注意：前端已经不再调 `/api/gif/precheck`（那一步会在导出时把人拦住），
+ * 类型留着是为了对齐仍在后端保留的诊断接口，别误以为它还在主流程里。
+ */
 export interface GifSuggestion {
   cornerMult: number;
   qrOpacity: number;
@@ -79,6 +85,14 @@ export interface GifMeta {
   warnings: string[];
   renderMillis: number;
   cached?: boolean;
+  /**
+   * 可扫性校验是否通过。
+   *
+   * 生成不再因为「扫不出来」失败（旧版返回 422 拦下来），所以这个字段是前端唯一
+   * 的告知依据：false 时结果卡标黄、说明原因，文件照样可以下载。
+   * 缺省按 true 处理（同订单重放的缓存结果）。
+   */
+  scanOk?: boolean;
 }
 
 export interface GenerateResult {

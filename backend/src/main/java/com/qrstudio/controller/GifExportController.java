@@ -19,9 +19,11 @@ import java.util.Map;
  *
  * <p>三个接口的分工：
  * <ul>
- *   <li>{@code /precheck} —— 免费、可匿名，只渲染末帧判断「能不能扫」，通过后才值得付钱；</li>
+ *   <li>{@code /precheck} —— 免费、可匿名，只渲染末帧判断「能不能扫」；
+ *       <b>前端已不再调用</b>，保留给线上排查与以后可能加的「先检测一下」按钮；</li>
  *   <li>{@code /clean-qr} —— 需登录（会落一份新图），把带了产品图案的二维码重绘成干净的标准码；</li>
- *   <li>{@code /generate} —— 需登录 + 已支付订单，出成品并核销。</li>
+ *   <li>{@code /generate} —— 需登录 + 已支付订单，出成品。可扫性不通过也照样交付，
+ *       结论放在 {@code meta.scanOk} / {@code meta.warnings} 里，由前端提示。</li>
  * </ul>
  */
 @RestController
@@ -73,7 +75,7 @@ public class GifExportController {
         }
     }
 
-    /** 把业务异常翻译成带 code 与附加数据的失败响应（422 会带上建议参数） */
+    /** 把业务异常翻译成带 code 的失败响应（402 需支付 / 429 限流 / 503 编码器缺失等） */
     private Result<?> failure(GifException e) {
         return Result.builder()
                 .success(false)

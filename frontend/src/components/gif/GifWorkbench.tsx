@@ -11,7 +11,6 @@ import {
   QrCode,
   RefreshCw,
   Sparkles,
-  Wand2,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { PaymentModal } from '@/components/workspace/PaymentModal';
@@ -24,9 +23,7 @@ import {
   DEFAULT_GIF_PARAMS,
   type CleanQrResult,
   type GifParams,
-  type GifSuggestion,
   type GenerateResult,
-  type PrecheckResult,
 } from '@/types/gif';
 
 interface ApiEnvelope<T> {
@@ -68,14 +65,19 @@ export const GifWorkbench: React.FC = () => {
   const [uploading, setUploading] = useState<'bg' | 'qr' | null>(null);
   const [cleaningQr, setCleaningQr] = useState(false);
 
-  const [checking, setChecking] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [suggestion, setSuggestion] = useState<GifSuggestion | null>(null);
-  const [suggestionReason, setSuggestionReason] = useState<string | null>(null);
   const [result, setResult] = useState<GenerateResult | null>(null);
 
   const [payOpen, setPayOpen] = useState(false);
+  /**
+   * 已付款但还没核销的订单号。
+   *
+   * <p>后端在「可扫性未通过」时**不核销**订单（本次不扣费），可前端如果把这个 id 丢了，
+   * 用户点「再生成一版」还是会回到支付框 —— 承诺就变成了假的。
+   * 所以付完款先记下来，直到有一次生成真的核销（`scanOk !== false`）才清掉。
+   */
+  const [paidOrderId, setPaidOrderId] = useState<string | null>(null);
 
   const paramsRef = useRef(params);
   paramsRef.current = params;
@@ -114,7 +116,6 @@ export const GifWorkbench: React.FC = () => {
   useEffect(() => {
     setResult(null);
     setError(null);
-    setSuggestion(null);
   }, [params.backgroundUrl, params.qrUrl]);
 
   const handleUpload = async (kind: 'bg' | 'qr', file: File) => {
@@ -184,7 +185,14 @@ export const GifWorkbench: React.FC = () => {
     }
   };
 
-  /** 走完整流程：预检 → （需要时）支付 → 生成 */
+  /**
+   * 一点就走：不再先跑一遍「可扫性预检」把人挡在门外。
+   *
+   * <p>旧流程是 precheck → 不通过就只给一张「当前参数扫不出来 / 一键应用建议值」，
+   * 用户必须先改参数再点第二次才拿到文件 —— 实测这是最容易被当成「按钮坏了」的一步。
+   * 现在直接生成，可扫性结论随结果一起返回（`meta.scanOk` / `meta.warnings`），
+   * 挡不住的由结果卡标红说明，不阻断交付。
+   */
   const runGenerate = async (orderId?: string) => {
     if (!user) {
       openAuthModal();
@@ -196,45 +204,20 @@ export const GifWorkbench: React.FC = () => {
     }
 
     setError(null);
-    setSuggestion(null);
-    setSuggestionReason(null);
-
-    // 1. 预检：免费、约半秒，把「扫不出来」挡在付费之前
-    if (!orderId) {
-      setChecking(true);
-      try {
-        const pre = await postGif<PrecheckResult>('/api/gif/precheck', params);
-        if (!pre.ok) {
-          setError(pre.message);
-          return;
-        }
-        const check = pre.data;
-        if (check && !check.ok) {
-          if (check.suggestion) {
-            setSuggestionReason(check.reason);
-            setSuggestion(check.suggestion);
-            setError(null);
-          } else {
-            // 没有建议值 = 参数救不回来（多半是素材本身的问题），必须把原因显示出来。
-            // 旧写法是 setSuggestion(null) 配 setError(null)：suggestion 为空的提示卡不渲染、
-            // 错误框也是空的，于是整个界面什么都不出现 —— 用户看到的就是「点了一下，没反应、也不下载」。
-            setSuggestion(null);
-            setSuggestionReason(null);
-            setError(check.reason || '当前参数扫不出来，也没有可用的替代参数，请换一套素材再试');
-          }
-          return;
-        }
-      } finally {
-        setChecking(false);
-      }
-    }
-
-    // 2. 生成（未付费会被 402 拦回，此时再拉起支付）
     setGenerating(true);
+    // 上次付过钱但没核销的单优先复用：那笔钱还没换来一次「达标」的产出
+    const effectiveOrderId = orderId ?? paidOrderId ?? undefined;
     try {
-      const res = await postGif<GenerateResult>('/api/gif/generate', { ...params, orderId });
+      const res = await postGif<GenerateResult>('/api/gif/generate', {
+        ...params,
+        orderId: effectiveOrderId,
+      });
       if (res.ok && res.data) {
         setResult(res.data);
+        // 核销了就别再留着这张单（再用会被判「已使用」）；没核销留着，下次免费重来
+        if (res.data.meta?.scanOk !== false) {
+          setPaidOrderId(null);
+        }
         return;
       }
       if (res.code === 401) {
@@ -242,12 +225,9 @@ export const GifWorkbench: React.FC = () => {
         return;
       }
       if (res.code === 402) {
+        // 单子作废 / 已用 / 不属于本人：留着只会一直 402，清掉重新走支付
+        setPaidOrderId(null);
         setPayOpen(true);
-        return;
-      }
-      if (res.code === 422) {
-        setSuggestion((res.data as unknown as GifSuggestion) ?? null);
-        setSuggestionReason(res.message);
         return;
       }
       setError(res.message || '生成失败');
@@ -258,19 +238,7 @@ export const GifWorkbench: React.FC = () => {
     }
   };
 
-  const applySuggestion = () => {
-    if (!suggestion) return;
-    patch({
-      cornerMult: suggestion.cornerMult,
-      qrOpacity: suggestion.qrOpacity,
-      qrSize: suggestion.qrSize,
-    });
-    setSuggestion(null);
-    setSuggestionReason(null);
-    setError(null);
-  };
-
-  const busy = checking || generating;
+  const busy = generating;
 
   return (
     <div className="mx-auto grid w-full max-w-6xl grid-cols-[minmax(0,1fr)] items-start gap-5 px-3 py-5 sm:px-4 lg:grid-cols-[minmax(0,1fr)_400px] lg:gap-6 lg:py-8">
@@ -317,7 +285,7 @@ export const GifWorkbench: React.FC = () => {
 
         <p className="text-[11px] leading-relaxed text-slate-400">
           预览为近似效果（浏览器与服务端的模糊、字体实现不同），最终以生成结果为准。
-          二维码在动图中会被淡化，请以「生成结果」里的可扫性校验为准。
+          二维码在动图中会被淡化，生成后结果卡里会标出可扫性校验结论。
         </p>
       </div>
 
@@ -326,32 +294,6 @@ export const GifWorkbench: React.FC = () => {
         <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm sm:p-5">
           <GifParamPanel params={params} onChange={patch} />
         </div>
-
-        {suggestion && (
-          <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4">
-            <div className="flex items-start gap-2">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
-              <div className="min-w-0 flex-1">
-                <p className="text-xs font-semibold text-amber-900">当前参数扫不出来</p>
-                <p className="mt-1 text-[11px] leading-relaxed text-amber-800">
-                  {suggestionReason || '二维码对比度不足，建议提高浓度与四角系数。'}
-                </p>
-                <p className="mt-2 font-mono text-[11px] text-amber-700">
-                  四角 {suggestion.cornerMult.toFixed(2)} · 浓度{' '}
-                  {Math.round(suggestion.qrOpacity * 100)}% · 尺寸 {suggestion.qrSize}px
-                </p>
-                <Button
-                  size="sm"
-                  onClick={applySuggestion}
-                  className="mt-2 h-8 gap-1.5 bg-amber-600 text-xs text-white hover:bg-amber-700"
-                >
-                  <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  一键应用建议值
-                </Button>
-              </div>
-            </div>
-          </div>
-        )}
 
         {error && (
           <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
@@ -369,7 +311,7 @@ export const GifWorkbench: React.FC = () => {
           {busy ? (
             <>
               <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-              {checking ? '正在检查可扫性…' : '正在生成，约需 6~10 秒…'}
+              正在生成，约需 6~10 秒…
             </>
           ) : (
             <>
@@ -388,6 +330,7 @@ export const GifWorkbench: React.FC = () => {
         actionType="gif_export"
         onSuccess={(orderId) => {
           setPayOpen(false);
+          setPaidOrderId(orderId);
           void runGenerate(orderId);
         }}
       />
@@ -466,6 +409,8 @@ const ResultCard: React.FC<{ result: GenerateResult; onRegenerate: () => void }>
   const meta = result.meta;
   const attempts = meta.attempts ?? [];
   const warnings = meta.warnings ?? [];
+  /** 后端不再用 422 拦截，改用这个标记说明「文件给了，但可能扫不出来」 */
+  const scanOk = meta.scanOk !== false;
 
   const [downloading, setDownloading] = useState(false);
   const [downloaded, setDownloaded] = useState(false);
@@ -515,11 +460,19 @@ const ResultCard: React.FC<{ result: GenerateResult; onRegenerate: () => void }>
   };
 
   return (
-    <div className="rounded-2xl border border-emerald-200 bg-emerald-50/60 p-4">
+    <div
+      className={`rounded-2xl border p-4 ${
+        scanOk ? 'border-emerald-200 bg-emerald-50/60' : 'border-amber-200 bg-amber-50/60'
+      }`}
+    >
       <div className="flex items-center gap-2">
-        <CheckCircle2 className="h-4 w-4 text-emerald-600" aria-hidden="true" />
-        <p className="text-sm font-bold text-emerald-900">
-          {meta.cached ? '已生成过，直接给你上次那份' : '生成完成'}
+        {scanOk ? (
+          <CheckCircle2 className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+        ) : (
+          <AlertCircle className="h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+        )}
+        <p className={`text-sm font-bold ${scanOk ? 'text-emerald-900' : 'text-amber-900'}`}>
+          {meta.cached ? '已生成过，直接给你上次那份' : scanOk ? '生成完成' : '已生成，但可扫性校验未通过'}
         </p>
       </div>
 
@@ -606,7 +559,10 @@ const ResultCard: React.FC<{ result: GenerateResult; onRegenerate: () => void }>
         </p>
       )}
       <p className="mt-2 text-[10px] leading-relaxed text-slate-500">
-        再生成需要重新下单（每次生成单独扣费）。文件保留 7 天，请及时下载保存。
+        {scanOk
+          ? '再生成需要重新下单（每次生成单独扣费）。'
+          : '本次未扣费，调整参数后可以直接再生成一次。'}
+        文件保留 7 天，请及时下载保存。
       </p>
     </div>
   );

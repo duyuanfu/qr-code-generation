@@ -8,6 +8,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.util.DigestUtils;
 
 import java.awt.image.BufferedImage;
 import java.io.IOException;
@@ -85,8 +86,10 @@ public class GifExportService {
     /**
      * 只渲染末帧，快速判断当前参数能不能扫出来。
      *
-     * <p>放在付费之前：用户等 8 秒才被告知「扫不出来、请重调」是最差的体验，
-     * 而这个判断只需要一次单帧渲染。
+     * <p><b>前端已经不再调它</b>：曾经的流程是「预检不过就拦住、给建议值、让用户改完再点」，
+     * 实测这是一次明显的流失点 —— 用户点一次没拿到文件，多半以为坏了。
+     * 现在生成不再被可扫性拦住，预检只在排查线上「这份素材到底能不能扫」时手调接口用，
+     * 也留给以后可能加的「先检测一下」按钮。
      */
     public PrecheckResult precheck(GifOptions options) {
         if (!precheckSlots.tryAcquire()) {
@@ -154,8 +157,9 @@ public class GifExportService {
         //
         // 这一档必须存在。密集码（微信个人码、长链接生成的码）在 320px 上单模块只有 5~6px，
         // 缩到 640/480 再糊一遍就散了 —— 颜色抬到顶（1.0/1.0）都过不了，放大到 400 就能过。
-        // 以前这里直接 return null，于是前端「一键应用建议值」永远不出现，
-        // 用户被卡在一个没有任何出路的状态里（旧前端在 suggestion 为空时还会静默，连提示都不显示）。
+        // 以前这里直接 return null，于是预检永远给不出建议值；当年前端有一张依赖它的
+        // 「一键应用建议值」提示卡，用户就被卡在一个没有任何出路的状态里
+        // （那张卡已随「导出不拦截」撤掉，probe 现在只服务诊断接口）。
         int base = opts.getQrSize();
         for (int bump : new int[]{40, 80, 120}) {
             int size = Math.min(QR_SIZE_MAX, base + bump);
@@ -208,21 +212,32 @@ public class GifExportService {
             BufferedImage qr = readImage(opts.getQrUrl(), "二维码图片", QR_SOURCE_SIDE);
             requireDecodableQr(qr);
 
-            Path outFile = outputFile(order);
+            Path outFile = outputFile(order, opts);
             Files.createDirectories(outFile.getParent());
 
             Attempt attempt = renderWithFallback(opts, bg, qr, outFile);
 
-            if (!attempt.outcome().report().allPass()) {
-                // 扫不出来是我们的参数问题，不该让用户为一次失败的产出付费
-                safeDelete(outFile);
-                Suggestion suggestion = probe(opts, bg, qr);
-                throw new GifException(422,
-                        attempt.outcome().report().reason() + "，请按建议调整后重试（本次未扣费）",
-                        suggestion);
+            boolean scanPassed = attempt.outcome().report().allPass();
+            if (!scanPassed) {
+                /*
+                 * 扫不出来不再拦。
+                 *
+                 * 旧行为是删掉产物、抛 422、让用户「按建议调整后重试」——用户点一次没拿到文件，
+                 * 还得回参数面板改一遍再点一次，很多人到这一步就以为是坏了。
+                 * 现在照常交付，把结论写进 warnings，由结果卡标红说明。
+                 *
+                 * 代价是「按当前参数确实可能扫不出来」，所以订单**不核销**：
+                 * 这次产出不达标，用户改完参数还能免费再生成一次。
+                 */
+                attempt.warnings().add("可扫性校验未通过：" + attempt.outcome().report().reason()
+                        + "。文件已按当前参数导出，建议放大二维码或提高浓度后重新生成（本次不扣费）。");
+                log.info("GIF 可扫性未通过但已交付：{}", attempt.outcome().report().reason());
             }
 
-            commitOrder(order, outFile);
+            // 只有达标才核销；不达标的单留在 paid，用户改参数后可免费重来
+            if (scanPassed) {
+                commitOrder(order, outFile);
+            }
 
             Map<String, Object> meta = new LinkedHashMap<>();
             meta.put("width", attempt.outcome().outputSize());
@@ -238,12 +253,13 @@ public class GifExportService {
             meta.put("blur", round2(opts.blurRadius()));
             meta.put("attempts", attempt.log());
             meta.put("warnings", attempt.warnings());
+            meta.put("scanOk", scanPassed);
             meta.put("renderMillis", attempt.outcome().renderMillis());
 
             return new GenerateResult("/uploads/gif/" + outFile.getFileName(), meta,
                     attempt.outcome().report().asMap());
         } catch (GifException e) {
-            // 业务异常原样抛出（422 建议参数、429 限流等），不要把 code 吞成 500
+            // 业务异常原样抛出（429 限流、503 编码器缺失等），不要把 code 吞成 500
             throw e;
         } catch (IOException e) {
             log.error("GIF 生成失败（IO）: {}", e.getMessage(), e);
@@ -389,15 +405,40 @@ public class GifExportService {
     private GenerateResult cachedResult(Order order) {
         Map<String, Object> meta = new LinkedHashMap<>();
         meta.put("cached", true);
+        // 同订单重放：这份文件当初是核销过的，可扫性按通过处理（前端据此决定标不标红）
+        meta.put("scanOk", true);
         return new GenerateResult(order.getResultUrl(), meta,
                 Map.of("800", true, "640_blur", true, "480_blur", true));
     }
 
-    private Path outputFile(Order order) {
-        String name = order != null
-                ? order.getId() + ".gif"
-                : "gif-" + java.util.UUID.randomUUID() + ".gif";
-        return Path.of(uploadDirPath, "gif", name);
+    private Path outputFile(Order order, GifOptions opts) {
+        String base = order != null ? order.getId() : "gif-" + java.util.UUID.randomUUID();
+        return Path.of(uploadDirPath, "gif", base + "-" + paramDigest(opts) + ".gif");
+    }
+
+    /**
+     * 参数指纹，进产物文件名。
+     *
+     * <p>「可扫性未通过也交付」之后，同一笔订单会被用**不同参数**重复生成。
+     * 文件名若只按订单号，第二次必然覆盖第一次，而 `/uploads/**` 带
+     * {@code max-age=300} —— 用户改完参数点重试，浏览器给回的仍是上一版，
+     * 界面上就是「改了参数什么都没变」。
+     *
+     * <p>参数相同 → 文件名相同（天然幂等，不产生垃圾）；参数一变 → 新文件，
+     * 缓存自然失效。旧文件由 {@code GifCleanupTask} 按 7 天清理。
+     */
+    private static String paramDigest(GifOptions o) {
+        String seed = String.join("|",
+                String.valueOf(o.getBackgroundUrl()), String.valueOf(o.getQrUrl()),
+                String.valueOf(o.getCaption()), String.valueOf(o.getCountdownTemplate()),
+                String.valueOf(o.getWaitSeconds()), String.valueOf(o.getFadeSeconds()),
+                String.valueOf(o.getHoldSeconds()), String.valueOf(o.getQrOffsetX()),
+                String.valueOf(o.getQrOffsetY()), String.valueOf(o.getQrSize()),
+                String.valueOf(o.getQrOpacity()), String.valueOf(o.getCornerMult()),
+                String.valueOf(o.getHaloAlpha()), String.valueOf(o.getBlur()),
+                String.valueOf(o.getOutputSize()), String.valueOf(o.getTargetSizeMb()));
+        return DigestUtils.md5DigestAsHex(seed.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                .substring(0, 8);
     }
 
     // ------------------------------------------------------------------
@@ -442,14 +483,6 @@ public class GifExportService {
     private void requireDecodableQr(BufferedImage qr) {
         if (!verifier.decodable(qr)) {
             throw new GifException(400, "二维码图片无法识别，请确认上传的是清晰的二维码图（黑码白底）");
-        }
-    }
-
-    private void safeDelete(Path path) {
-        try {
-            Files.deleteIfExists(path);
-        } catch (IOException ignored) {
-            // 删不掉就留着，下次同订单覆盖
         }
     }
 

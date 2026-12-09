@@ -46,7 +46,7 @@ const Slider: React.FC<{
  *
  * <p>默认只暴露四件用户真正关心的事：文案、倒计时长度、二维码多大、二维码多淡。
  * 四角系数、衬底不透明度、虚化半径这些旋钮放「高级」里 —— 它们决定「能不能扫」，
- * 但普通用户调不动也不该调，出问题时用一键应用建议值解决。
+ * 但普通用户调不动也不该调，只有结果卡提示「可扫性未通过」时才需要进来手动救一把。
  */
 export const GifParamPanel: React.FC<Props> = ({ params, onChange }) => {
   const [advanced, setAdvanced] = useState(false);
